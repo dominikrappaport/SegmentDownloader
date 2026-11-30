@@ -242,3 +242,11 @@ uv run pytest              # run the tests (they use a simulated browser, no Str
 uv run ruff check .        # lint
 uv run ruff format .       # format
 ```
+
+## Releasing
+
+1. Set the new version in `pyproject.toml` and merge it into `main`.
+2. Create a GitHub release with the tag `v<version>` (e.g. `v0.2.0`).
+
+The workflow `.github/workflows/publish.yml` then tests and builds the package and uploads it to PyPI
+using trusted publishing (no API token needed).
