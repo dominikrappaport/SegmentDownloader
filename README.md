@@ -246,7 +246,7 @@ uv run ruff format .       # format
 ## Releasing
 
 1. Set the new version in `pyproject.toml` and merge it into `main`.
-2. Create a GitHub release with the tag `v<version>` (e.g. `v0.2.0`).
+2. Push the tag `v<version>` (e.g. `v0.2.0`), for example by creating a GitHub release with that tag.
 
-The workflow `.github/workflows/publish.yml` then tests and builds the package and uploads it to PyPI
-using trusted publishing (no API token needed).
+The workflow `.github/workflows/release.yml` then checks that the tag matches the version, runs the tests,
+builds the package and uploads it to PyPI using trusted publishing (no API token needed).

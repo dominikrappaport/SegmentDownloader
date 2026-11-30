@@ -1,5 +1,11 @@
 name: Publish to PyPI
 
+# Pushing a tag v<version> (e.g. v0.2.0) publishes the package to PyPI.
+# Authentication uses PyPI's trusted publishing (OpenID Connect), so no API token
+# is needed. PyPI's trusted publisher for segment_downloader must be set to
+# owner "dominikrappaport", repository "SegmentDownloader", workflow
+# "release.yml" and environment "UV".
+
 on:
   push:
     tags:
@@ -9,7 +15,9 @@ jobs:
   release:
     name: Publish to PyPI
     runs-on: ubuntu-latest
-    environment: UV
+    environment:
+      name: UV
+      url: https://pypi.org/project/segment_downloader/
     permissions:
       id-token: write
     steps:
@@ -18,11 +26,22 @@ jobs:
       - name: Install uv and setup the python version
         uses: astral-sh/setup-uv@v5
 
+      - name: Check that the tag matches the package version
+        run: |
+          version=$(sed -n 's/^version = "\(.*\)"$/\1/p' pyproject.toml)
+          if [ "${GITHUB_REF_NAME}" != "v${version}" ]; then
+            echo "Tag ${GITHUB_REF_NAME} doesn't match version ${version} in pyproject.toml"
+            exit 1
+          fi
+
       - name: Install the project
         run: uv sync --all-groups
+
+      - name: Test
+        run: uv run pytest
 
       - name: Build wheel
         run: uv build
 
       - name: Publish package
-        run: uv publish --token ${{ secrets.PYPI_TOKEN }}
+        run: uv publish --trusted-publishing always
