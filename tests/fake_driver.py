@@ -79,12 +79,17 @@ class FakeDriver:
         self.menus_missing = False
         self.missing_options: List[str] = []
         self.javascript_clicks: List[str] = []
+        self.no_table = False
+        self.current_url = "about:blank"
+        self.title = ""
 
     # --- navigation ---------------------------------------------------------
 
     def get(self, url: str) -> None:
         assert url == downloader.SEGMENT_URL.format(segment_id=SEGMENT_ID), url
         self.state = {"sex": None, "age": None, "weight": None, "page": 1}
+        self.current_url = url
+        self.title = "Segment | Strava"
         self.reload()
 
     def reload(self, **change) -> None:
@@ -139,7 +144,7 @@ class FakeDriver:
 
     def find_elements(self, by: str, value: str) -> List[FakeElement]:
         if by == By.XPATH and value == ROWS_XPATH:
-            return [FakeElement(self, "row")]
+            return [] if self.no_table else [FakeElement(self, "row")]
         if by == By.LINK_TEXT and value == "→":
             if self.state["page"] < self.page_count():
                 return [FakeElement(self, "next")]
@@ -160,6 +165,12 @@ class FakeDriver:
     # --- scripts ------------------------------------------------------------
 
     def execute_script(self, script: str, *args):
+        if script == downloader.READ_TABLE_SCRIPT and self.no_table:
+            return None
+        if script == downloader.DEBUG_SUMMARY_SCRIPT:
+            return f"URL: {self.current_url}\nTitle: {self.title}"
+        if script == "return document.documentElement.outerHTML;":
+            return "<html><body>fake page</body></html>"
         if script == downloader.READ_TABLE_SCRIPT:
             self.table_reads += 1
             if self.interrupt_at == self.table_reads:
@@ -188,6 +199,11 @@ class FakeDriver:
             self.click(args[0])
             return None
         raise AssertionError(f"unexpected script {script}")
+
+    def save_screenshot(self, path: str) -> bool:
+        with open(path, "wb") as file:
+            file.write(b"PNG")
+        return True
 
     def quit(self) -> None:
         pass

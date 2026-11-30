@@ -114,3 +114,10 @@ GitHub.sublime-settings
 
 # No Cookies files
 *.pkl
+
+# Files written by segment_downloader
+debug/
+state.json
+state.json.tmp
+cookies.pkl
+state.pkl

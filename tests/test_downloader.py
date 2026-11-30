@@ -122,6 +122,26 @@ def test_unavailable_filter_is_skipped_with_warning(fake_driver, caplog):
     assert "Can't apply the filter (Women, 75+)" in caplog.text
 
 
+def test_debug_dump_when_table_is_missing(fake_driver, capsys, caplog):
+    fake_driver.no_table = True
+    assert run_cli("--debug") == 1
+
+    err = capsys.readouterr().err
+    assert "Can't read the leaderboard table" in err
+    assert "No leaderboard table appeared" in caplog.text
+    assert "Saved debug information" in err
+    with open(os.path.join("debug", "summary.txt"), encoding="utf-8") as file:
+        assert file.read().startswith("URL: https://www.strava.com/segments/42")
+    assert os.path.exists(os.path.join("debug", "page.html"))
+    assert os.path.exists(os.path.join("debug", "screenshot.png"))
+
+
+def test_no_debug_dump_without_option(fake_driver):
+    fake_driver.no_table = True
+    assert run_cli() == 1
+    assert not os.path.exists("debug")
+
+
 def test_invalid_arguments(capsys):
     with pytest.raises(SystemExit) as exc:
         cli.main(["abc"])

@@ -86,6 +86,12 @@ def build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="Only print warnings and errors, no progress.",
     )
+    parser.add_argument(
+        "--debug",
+        action="store_true",
+        help="Print debug messages and, if the download fails, save the page "
+        "(HTML, screenshot and a structure summary) to the directory 'debug'.",
+    )
     return parser
 
 
@@ -119,6 +125,19 @@ def check_resume_arguments(
             )
 
 
+def save_debug_info(leaderboard: SegmentDownloader) -> None:
+    """Save the current page for debugging and tell the user what was saved."""
+    files = leaderboard.save_debug_info()
+    if files:
+        print(
+            "Saved debug information: " + ", ".join(files) + "\n"
+            "summary.txt contains the page structure without athlete names. "
+            "page.html and screenshot.png also contain athlete names and your "
+            "account details; review them before sharing.",
+            file=sys.stderr,
+        )
+
+
 def main(argv: Optional[List[str]] = None) -> None:
     """Main function to download the leaderboard data."""
     args = build_parser().parse_args(argv)
@@ -128,6 +147,9 @@ def main(argv: Optional[List[str]] = None) -> None:
         format="%(message)s",
         stream=sys.stderr,
     )
+    if args.debug:
+        # Only this package: Selenium's debug output would drown everything else
+        logging.getLogger("segment_downloader").setLevel(logging.DEBUG)
 
     try:
         if args.resume:
@@ -157,7 +179,12 @@ def main(argv: Optional[List[str]] = None) -> None:
                     f"Weight: {leaderboard.weight_filters}"
                 )
 
-            leaderboard.scrape_leaderboard()
+            try:
+                leaderboard.scrape_leaderboard()
+            except SegmentDownloaderException:
+                if args.debug:
+                    save_debug_info(leaderboard)
+                raise
     except KeyboardInterrupt:
         # The state is saved after every page, so there is nothing to save here.
         if os.path.exists(FILENAME_STATE):

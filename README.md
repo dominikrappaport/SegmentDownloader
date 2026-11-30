@@ -125,6 +125,11 @@ the name `leaderboard_12345678.csv`. While downloading, it prints its progress (
 `--quiet` to only see warnings and errors. With `--headless`, Firefox runs without a visible window,
 e.g. on a server.
 
+If the download fails, run it again with `--debug`. It prints more details and saves the page as the
+browser saw it to the directory `debug`: `summary.txt` (the page structure without athlete names),
+`page.html` and `screenshot.png`. The last two contain athlete names and your account details, so review
+them before sharing.
+
 If the cookies have expired, the script stops with an error message. Run `segment_downloader_authenticate`
 again in that case.
 
