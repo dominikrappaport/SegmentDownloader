@@ -12,6 +12,23 @@ dependencies = [
 segment_downloader = "segment_downloader.cli:main"
 segment_downloader_authenticate = "segment_downloader.authenticate:main"
 
+[dependency-groups]
+dev = [
+    "pytest>=8",
+    "ruff>=0.8",
+]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+
+[tool.ruff]
+line-length = 88
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "B"]
+# Long help texts and error messages
+ignore = ["E501"]
+
 [build-system]
 requires = ["uv_build>=0.9.1,<0.10.0"]
 build-backend = "uv_build"
