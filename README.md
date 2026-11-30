@@ -49,6 +49,10 @@ To make the script work in such a condition, the user can interrupt the script u
 and continue another day. With the switch `--resume` it continues where it left off. Obviously that
 may introduce inconsistencies in the data as the leaderboard may have changed in the meantime.
 
+The progress is saved to the file `state.json` after every page, so `--resume` also works after the
+script stopped because of an error (e.g. a rate limit or a network problem). The file is removed once
+the CSV file has been written.
+
 Furthermore, Strava enforces a rate limit to prevent people from accessing their site too frequently. Again, that 
 works against us. If that rate limit kicks in, the website freezes in state "Loading". The script will typically 
 throw the following error message:
@@ -165,14 +169,15 @@ bash segment_downloader 12345678 --filter-sex "Men" --filter-age "25 to 34,35 to
 - If no filters are specified, all categories are downloaded (default behavior)
 - Multiple values for each filter can be specified using comma-separated lists
 - The script validates filter values and will show an error if invalid values are provided
-- Filters are saved in the state file, so the `--resume` option will continue with the same filters
+- Filters are saved in the state file, so the `--resume` option will continue with the same filters.
+  Passing different filters or a different segment ID together with `--resume` is rejected.
 
 ## Usage with large segments
 
 To work around Strava's rate limit we recommend the following strategy:
 
-1. Download the segment in smaller chunks. At the moment, the script throws an error message when it gets blocked by Strava and the
-   effort to download was in vain.
+1. Download the segment in smaller chunks. When Strava blocks the script, it stops with an error message. The pages downloaded
+   so far are kept in `state.json`, so you can continue later with `--resume`.
 2. You can use Ctrl+C and then the `resume` option to interrupt and resume the download. Then, possibly interrupt again and resume again etc.
 3. This can be automated with a tool like `gtimeout`. The following example illustrates how to download a large segment in junks of 10 minutes.
 

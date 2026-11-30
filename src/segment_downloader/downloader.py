@@ -5,8 +5,12 @@ Written by Dominik Rappaport, dominik@rappaport.at, 2024
 """
 
 import csv
+import json
+import os
 import pickle
-from typing import Dict, List, Optional, Tuple
+from dataclasses import dataclass
+from typing import Any, Dict, List, Optional, Tuple
+from urllib.parse import parse_qs, urlencode, urlsplit, urlunsplit
 
 from selenium import webdriver
 from selenium.common.exceptions import (
@@ -25,11 +29,14 @@ from .constants import (
     CATEGORIES_WEIGHT,
     FILENAME_COOKIES,
     FILENAME_STATE,
+    FILENAME_STATE_LEGACY,
 )
 from .exceptions import SegmentDownloaderException
 
 LeaderBoardType = List[Dict[str, Optional[str]]]
 LeaderBoardFilterType = Tuple[Optional[str], Optional[str], Optional[str]]
+
+STATE_VERSION = 1
 
 # Maximum time (in seconds) to wait for Strava to load a page or apply a filter
 TIMEOUT = 30
@@ -54,6 +61,34 @@ return {
     rows: Array.from(table.querySelectorAll(":scope > tbody > tr"), (r) => texts(r, "td")),
 };
 """
+
+
+@dataclass(frozen=True)
+class Phase:
+    """One pass over the leaderboard with a combination of filters applied.
+
+    The overall leaderboard has no filters, the category leaderboards combine sex
+    with either an age group or a weight group."""
+
+    sex: Optional[str] = None
+    age: Optional[str] = None
+    weight: Optional[str] = None
+
+    @property
+    def key(self) -> LeaderBoardFilterType:
+        """The key of this phase's data in SegmentDownloader.leaderboard_data."""
+        return (self.sex, self.age, self.weight)
+
+
+def build_phases(
+    sex_filters: List[str], age_filters: List[str], weight_filters: List[str]
+) -> List[Phase]:
+    """Return the phases to scrape in order: overall, sex/age, sex/weight."""
+    return (
+        [Phase()]
+        + [Phase(sex=s, age=a) for s in sex_filters for a in age_filters]
+        + [Phase(sex=s, weight=w) for s in sex_filters for w in weight_filters]
+    )
 
 
 def entry_key(entry: Dict[str, Optional[str]]) -> Tuple[Optional[str], ...]:
@@ -141,19 +176,6 @@ class SegmentDownloader:
                 f"Can't close the driver ({exc.msg})."
             ) from exc
 
-    def __getstate__(self):
-        """Return the state of the object for pickling. We need to override this methode to
-        exclude the driver object from the state."""
-        state = self.__dict__.copy()
-        del state["driver"]
-        return state
-
-    def __setstate__(self, state):
-        """Set the state of the object for unpickling. We need to override this method to
-        recreate the driver object."""
-        self.__dict__.update(state)
-        self.driver = self.__create_driver()
-
     @staticmethod
     def __create_driver() -> webdriver.Firefox:
         """Login to Strava using the cookies and return the driver.
@@ -193,9 +215,6 @@ class SegmentDownloader:
         try:
             self.driver.get(f"https://www.strava.com/segments/{self.segment_id}")
             self.__wait_for_results()
-
-            if self.completed_page > 0:
-                self.__go_to_leaderboard_page()
         except WebDriverException as exc:
             raise SegmentDownloaderException(
                 f"Can't retrieve the segment page "
@@ -208,14 +227,10 @@ class SegmentDownloader:
         Note: Strava's website requires this rather strange methode to manipulate the next page
         button's link target. If we just call the URL it refers it won't work."""
         button = self.driver.find_element(By.LINK_TEXT, "→")
-        old_href = button.get_attribute("href")
-
-        left = old_href.find("page=") + 5
-        right = old_href[left:].find("&")
-
-        new_href = (
-            old_href[:left] + str(self.completed_page + 1) + old_href[left:][right:]
-        )
+        url = urlsplit(button.get_attribute("href"))
+        query = parse_qs(url.query, keep_blank_values=True)
+        query["page"] = [str(self.completed_page + 1)]
+        new_href = urlunsplit(url._replace(query=urlencode(query, doseq=True)))
 
         self.driver.execute_script(
             f'document.getElementById("results").getElementsByClassName("next_page")'
@@ -294,29 +309,36 @@ class SegmentDownloader:
                 f"Can't read the leaderboard table ({exc}). Either Strava changed the document structure or, more likely, an invalid segment ID was provided."
             ) from exc
 
-    def __read_full_tables(self, filters: Dict[str, str]) -> None:
-        """Read the full table
+    def __read_full_tables(self, phase: Phase) -> None:
+        """Read all pages of the leaderboard for the given phase.
 
-        :param filters: The filters to apply to the table
+        Starts after the pages already read (when resuming) and saves the state after
+        every page, so an interrupted download can be resumed.
+
+        :param phase: The phase to read
 
         :exception SegmentDownloaderException: If the table can't be read or
-        the filters can't be applied"""
-        sex: Optional[str] = filters["sex"] if "sex" in filters else None
-        age: Optional[str] = filters["age"] if "age" in filters else None
-        weight: Optional[str] = filters["weight"] if "weight" in filters else None
+        the state can't be saved"""
+        try:
+            self.__apply_filters(phase)
+        except WebDriverException:
+            return
 
         try:
-            self.__apply_filters(filters)
+            if self.completed_page > 0:
+                self.__go_to_leaderboard_page()
         except WebDriverException as exc:
-            return
+            raise SegmentDownloaderException(
+                f"Can't jump to page {self.completed_page + 1} ({exc.msg})."
+            ) from exc
 
         while True:
             try:
                 current_page = self.__read_table()
 
-                self.leaderboard_data[(sex, age, weight)].extend(current_page)
-
+                self.leaderboard_data[phase.key].extend(current_page)
                 self.completed_page += 1
+                self.save_state()
 
                 next_button = self.driver.find_element(By.LINK_TEXT, "→")
                 self.__click_and_wait_for_results(next_button)
@@ -327,69 +349,47 @@ class SegmentDownloader:
                     f"Can't navigate to the next page ({exc.msg})."
                 ) from exc
 
-    def __apply_filters(self, filters: Dict[str, str]) -> None:
-        """Apply the filters to the leaderboard view."""
-        if "age" in filters:
+    def __apply_filters(self, phase: Phase) -> None:
+        """Apply the phase's filters to the leaderboard view."""
+        if phase.age is not None:
             self.__click_when_clickable(
                 By.CSS_SELECTOR, ".list-unstyled:nth-child(5) .expand"
             )
-            self.__click_filter(By.LINK_TEXT, filters["age"])
-        if "weight" in filters:
+            self.__click_filter(By.LINK_TEXT, phase.age)
+        if phase.weight is not None:
             self.__click_when_clickable(
                 By.CSS_SELECTOR, ".list-unstyled:nth-child(6) .expand"
             )
-            self.__click_filter(By.LINK_TEXT, filters["weight"])
-        if "sex" in filters:
+            self.__click_filter(By.LINK_TEXT, phase.weight)
+        if phase.sex is not None:
             self.__click_when_clickable(
                 By.CSS_SELECTOR, ".text-nowrap:nth-child(4) .btn"
             )
-            self.__click_filter(By.LINK_TEXT, filters["sex"])
-
-    def __scrape_current_leaderboard(
-        self, filters: Dict[str, str], phase_counter: int
-    ) -> None:
-        """Scape the leaderboard and return the dictionary.
-
-        :param filters: The filters to apply to the table
-        :param phase_counter: The current phase
-        :return: A list of dictionaries with the leaderboard data
-
-        :exception SegmentDownloaderException: If the leaderboard can't be scraped"""
-        if self.completed_phase < phase_counter:
-            self.__go_to_segment_page()
-
-            self.__read_full_tables(filters)
-
-            self.completed_phase += 1
-            self.completed_page = 0
+            self.__click_filter(By.LINK_TEXT, phase.sex)
 
     def scrape_leaderboard(self) -> None:
         """Scrape the leaderboard, add the categories and write the data to a CSV file.
 
+        Phases completed earlier (when resuming) are skipped. The state file is
+        removed once the CSV file has been written.
+
         :exception SegmentDownloaderException: If the leaderboard can't be scraped or
         the data can't be written to a CSV file."""
         try:
-            phase_counter: int = 1
-            self.__scrape_current_leaderboard({}, phase_counter)
-            phase_counter += 1
+            phases = build_phases(
+                self.sex_filters, self.age_filters, self.weight_filters
+            )
 
-            for s in self.sex_filters:
-                for a in self.age_filters:
-                    self.__scrape_current_leaderboard(
-                        {"sex": s, "age": a}, phase_counter
-                    )
-                    phase_counter += 1
+            for phase in phases[self.completed_phase :]:
+                self.__go_to_segment_page()
+                self.__read_full_tables(phase)
 
-            for s in self.sex_filters:
-                for w in self.weight_filters:
-                    self.__scrape_current_leaderboard(
-                        {"sex": s, "weight": w}, phase_counter
-                    )
-                    phase_counter += 1
+                self.completed_phase += 1
+                self.completed_page = 0
+                self.save_state()
 
             self.__add_attributes()
 
-            # TODO filter out attributes not matching the selected filters
             filter_sex_present = not self.sex_filters == CATEGORIES_SEX
             filter_age_present = not self.age_filters == CATEGORIES_AGE
             filter_weight_present = not self.weight_filters == CATEGORIES_WEIGHT
@@ -417,6 +417,7 @@ class SegmentDownloader:
                 )
 
             self.__write_to_csv()
+            self.remove_state()
         except WebDriverException as exc:
             raise SegmentDownloaderException(
                 f"Can't scrape the leaderboard ({exc.msg})."
@@ -485,24 +486,96 @@ class SegmentDownloader:
             ) from exc
 
     def save_state(self) -> None:
-        """Save the current state of the SegmentDownloader object.
+        """Save the progress and the data read so far to a JSON file.
+
+        The file is replaced atomically, so an interruption while saving never
+        leaves a broken state file behind.
 
         :exception SegmentDownloaderException: If the state can't be saved."""
+        state: Dict[str, Any] = {
+            "version": STATE_VERSION,
+            "segment_id": self.segment_id,
+            "sex_filters": self.sex_filters,
+            "age_filters": self.age_filters,
+            "weight_filters": self.weight_filters,
+            "completed_phase": self.completed_phase,
+            "completed_page": self.completed_page,
+            "leaderboard_data": [
+                {"sex": s, "age": a, "weight": w, "entries": entries}
+                for (s, a, w), entries in self.leaderboard_data.items()
+            ],
+        }
+        temp_file = f"{FILENAME_STATE}.tmp"
         try:
-            with open(FILENAME_STATE, "wb") as file:
-                pickle.dump(self, file)
-        except (IOError, pickle.PickleError) as exc:
+            with open(temp_file, "w", encoding="utf-8") as file:
+                json.dump(state, file)
+            os.replace(temp_file, FILENAME_STATE)
+        except (OSError, TypeError, ValueError) as exc:
             raise SegmentDownloaderException(f"Can't save the state ({exc}).") from exc
 
     @staticmethod
-    def load_state() -> "SegmentDownloader":
-        """Load the state of the SegmentDownloader object.
+    def read_state() -> Dict[str, Any]:
+        """Read the saved state without creating a driver.
+
+        :return: The saved state
+
+        :exception SegmentDownloaderException: If the state can't be read."""
+        if not os.path.exists(FILENAME_STATE) and os.path.exists(
+            FILENAME_STATE_LEGACY
+        ):
+            raise SegmentDownloaderException(
+                f"Found a state file ({FILENAME_STATE_LEGACY}) from an older version, "
+                "which can't be resumed. Please start the download again without "
+                "--resume."
+            )
+        try:
+            with open(FILENAME_STATE, encoding="utf-8") as file:
+                state = json.load(file)
+        except (OSError, ValueError) as exc:
+            raise SegmentDownloaderException(f"Can't load the state ({exc}).") from exc
+
+        if not isinstance(state, dict) or state.get("version") != STATE_VERSION:
+            raise SegmentDownloaderException(
+                f"Unsupported state file format in {FILENAME_STATE}."
+            )
+        return state
+
+    @classmethod
+    def load_state(cls) -> "SegmentDownloader":
+        """Create a SegmentDownloader object from the saved state.
 
         :return: The SegmentDownloader object
 
-        :exception SegmentDownloaderException: If the state can't be loaded."""
+        :exception SegmentDownloaderException: If the state can't be loaded or the
+        driver can't be created."""
+        state = cls.read_state()
         try:
-            with open(FILENAME_STATE, "rb") as file:
-                return pickle.load(file)
-        except (IOError, pickle.PickleError) as exc:
-            raise SegmentDownloaderException(f"Can't load the state ({exc}).") from exc
+            downloader = cls(
+                state["segment_id"],
+                sex_filters=state["sex_filters"],
+                age_filters=state["age_filters"],
+                weight_filters=state["weight_filters"],
+            )
+            downloader.completed_phase = int(state["completed_phase"])
+            downloader.completed_page = int(state["completed_page"])
+            for item in state["leaderboard_data"]:
+                downloader.leaderboard_data[
+                    (item["sex"], item["age"], item["weight"])
+                ] = item["entries"]
+        except (KeyError, TypeError, ValueError) as exc:
+            raise SegmentDownloaderException(
+                f"Invalid state file {FILENAME_STATE} ({exc})."
+            ) from exc
+        return downloader
+
+    @staticmethod
+    def remove_state() -> None:
+        """Remove the state file after a successful download."""
+        try:
+            os.remove(FILENAME_STATE)
+        except FileNotFoundError:
+            pass
+        except OSError as exc:
+            raise SegmentDownloaderException(
+                f"Can't remove the state file ({exc})."
+            ) from exc

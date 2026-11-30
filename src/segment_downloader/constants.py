@@ -5,7 +5,9 @@ Written by Dominik Rappaport, dominik@rappaport.at, 2024
 
 from typing import List
 
-FILENAME_STATE = "state.pkl"
+FILENAME_STATE = "state.json"
+# State file written by versions up to 0.1.3, which can't be resumed any more
+FILENAME_STATE_LEGACY = "state.pkl"
 FILENAME_COOKIES = "cookies.pkl"
 
 CATEGORIES_SEX: List[str] = ["Men", "Women"]

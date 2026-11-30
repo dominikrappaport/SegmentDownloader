@@ -38,6 +38,36 @@ def validate_filter_values(
     return values
 
 
+def check_resume_arguments(
+    segment_id: str,
+    sex_filters: List[str],
+    age_filters: List[str],
+    weight_filters: List[str],
+) -> None:
+    """Make sure the arguments given with --resume match the saved download.
+
+    :exception SegmentDownloaderException: If the segment ID or the filters differ
+    from the saved state"""
+    state = SegmentDownloader.read_state()
+
+    if state["segment_id"] != segment_id:
+        raise SegmentDownloaderException(
+            f"The saved download is for segment {state['segment_id']}, "
+            f"not {segment_id}."
+        )
+
+    for name, given, saved in (
+        ("sex", sex_filters, state["sex_filters"]),
+        ("age", age_filters, state["age_filters"]),
+        ("weight", weight_filters, state["weight_filters"]),
+    ):
+        if given and given != saved:
+            raise SegmentDownloaderException(
+                f"The {name} filter can't be changed when resuming "
+                f"(saved: {', '.join(saved)})."
+            )
+
+
 def main() -> None:
     """Main function to download the leaderboard data."""
     try:
@@ -75,28 +105,37 @@ def main() -> None:
             args.filter_weight, CATEGORIES_WEIGHT, "weight"
         )
 
-        leaderboard: SegmentDownloader = (
-            SegmentDownloader.load_state()
-            if args.resume
-            else SegmentDownloader(
+        if args.resume:
+            check_resume_arguments(
+                str(args.segment_id), sex_filters, age_filters, weight_filters
+            )
+            leaderboard = SegmentDownloader.load_state()
+        else:
+            leaderboard = SegmentDownloader(
                 str(args.segment_id),
                 sex_filters=sex_filters if sex_filters else None,
                 age_filters=age_filters if age_filters else None,
                 weight_filters=weight_filters if weight_filters else None,
             )
-        )
 
         # Print filter information
-        if sex_filters or age_filters or weight_filters:
+        if (
+            leaderboard.sex_filters != CATEGORIES_SEX
+            or leaderboard.age_filters != CATEGORIES_AGE
+            or leaderboard.weight_filters != CATEGORIES_WEIGHT
+        ):
             print(
-                f"Applying filters - Sex: {sex_filters or 'all'}, "
-                f"Age: {age_filters or 'all'}, Weight: {weight_filters or 'all'}"
+                f"Applying filters - Sex: {leaderboard.sex_filters}, "
+                f"Age: {leaderboard.age_filters}, Weight: {leaderboard.weight_filters}"
             )
 
         try:
             leaderboard.scrape_leaderboard()
         except KeyboardInterrupt:
-            leaderboard.save_state()
+            # The state is saved after every page, so there is nothing to save here.
+            print(
+                "\nInterrupted. Continue the download with --resume.", file=sys.stderr
+            )
             sys.exit(0)
     except SegmentDownloaderException as exc:
         print(f"Error: {exc}", file=sys.stderr)
