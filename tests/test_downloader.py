@@ -10,7 +10,7 @@ import pytest
 from segment_downloader import cli, downloader
 from segment_downloader.exceptions import SegmentDownloaderException
 
-from .fake_driver import SEGMENT_ID
+from .fake_driver import SEGMENT_ID, blocked_answer
 
 
 def run_cli(*args, segment_id=SEGMENT_ID):
@@ -119,8 +119,8 @@ def test_rate_limit_then_resume(fake_driver, capsys):
 
     fake_driver.requests = []
     fake_driver.fail_at = 7
-    assert run_cli() == 1
-    assert "rate limit" in capsys.readouterr().err
+    assert run_cli() == cli.EXIT_BLOCKED
+    assert "HTTP status 429" in capsys.readouterr().err
     assert os.path.exists(downloader.FILENAME_STATE)
 
     fake_driver.fail_at = None
@@ -130,20 +130,22 @@ def test_rate_limit_then_resume(fake_driver, capsys):
 
 def test_http_error_with_debug_dump(fake_driver, capsys):
     fake_driver.fail_at = 1
-    fake_driver.fail_status = 403
+    fake_driver.failure = blocked_answer(404, "Not Found")
     assert run_cli("--debug") == 1
-    assert "HTTP status 403" in capsys.readouterr().err
+    assert "HTTP status 404" in capsys.readouterr().err
     with open(os.path.join("debug", "api_response.json"), encoding="utf-8") as file:
         response = json.load(file)
-    assert response["status"] == 403
-    assert response["url"].startswith(f"/frontend/segments/{SEGMENT_ID}/leaderboard")
+    assert response["status"] == 404
+    assert response["request"].startswith(
+        f"/frontend/segments/{SEGMENT_ID}/leaderboard"
+    )
     for name in ("summary.txt", "page.html", "screenshot.png"):
         assert os.path.exists(os.path.join("debug", name))
 
 
 def test_no_debug_dump_without_option(fake_driver):
     fake_driver.fail_at = 1
-    assert run_cli() == 1
+    assert run_cli() == cli.EXIT_BLOCKED
     assert not os.path.exists("debug")
 
 
