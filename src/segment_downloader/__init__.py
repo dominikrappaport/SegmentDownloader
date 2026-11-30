@@ -6,6 +6,8 @@ information and write the results in a CSV file.
 Written by Dominik Rappaport, dominik@rappaport.at, 2024
 """
 
+from importlib.metadata import PackageNotFoundError, version
+
 from .authenticate import authenticate
 from .constants import (
     CATEGORIES_AGE,
@@ -28,7 +30,10 @@ __all__ = [
     "CATEGORIES_WEIGHT",
 ]
 
-__version__ = "0.1.3"
+try:
+    __version__ = version("segment_downloader")
+except PackageNotFoundError:  # running from a source tree without installation
+    __version__ = "unknown"
 __author__ = "Dominik Rappaport"
 __email__ = "dominik@rappaport.at"
 __license__ = "MIT"

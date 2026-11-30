@@ -121,7 +121,15 @@ segment_downloader 12345678
 ```
 
 The script will download the leaderboard of the segment with the ID 12345678. It creates a CSV file with 
-the name `leaderboard_12345678.csv`.
+the name `leaderboard_12345678.csv`. While downloading, it prints its progress (phase and page); use
+`--quiet` to only see warnings and errors. With `--headless`, Firefox runs without a visible window,
+e.g. on a server.
+
+If the cookies have expired, the script stops with an error message. Run `segment_downloader_authenticate`
+again in that case.
+
+If your Strava account uses one-time codes instead of a password, `segment_downloader_authenticate` asks
+for the code Strava sent to your email address.
 
 You can interrupt the script at any time using Ctrl+C as described above the paragraph
 [Challenges that come with screen scraping](#challenges-that-come-with-screen-scraping). 
@@ -197,15 +205,17 @@ For very large segments, using demographic filters can dramatically reduce downl
 segment_downloader 12345678 --filter-sex "Men" --filter-age "25 to 34,35 to 44"
 ```
 
-Note: By default `gtimeout` repeats the signal if the script doesn't exit instantly. As we catch SIGINT and save the data, sending the signal
-a second time breaks the script. That will hopefully be fixed in the future. In the meantime, we use the `-f` option to prevent that. Of course
-above mentioned approach could also be implemented manually, without tools like gtimeout.
+Note: The progress is saved after every page, so a second SIGINT (e.g. from `gtimeout` without `-f`) loses at most the
+page being downloaded. Of course above mentioned approach could also be implemented manually, without tools like gtimeout.
 
 # Notes and Warnings
 
-- The script uses the Firefox browser and expects the Strava page to be in English. It may fail if
-  the pages are in a different language because we identify for examples buttons or the categories
-  with their labels.
+- The script uses the Firefox browser. It requests the Strava pages in English (`?hl=en-US`)
+  regardless of your account's language, because buttons and categories are identified by their labels.
+- Speed, heart rate, power and VAM are exported as plain numbers without units. The units are those of
+  your Strava account (e.g. km/h or mi/h). Power is only exported when it was measured with a power meter.
+- Filters that Strava doesn't offer for a segment are skipped with a warning; the athletes of that
+  category then have no age or weight group in the CSV file.
 - The script tries to compile a single leaderboard list with all data in one table. In Strava for
   example age groups, sex and weight groups are not included in the full table. You can only
   see if a user is male or female if the leaderboard entry is displayed when the respective filter
@@ -213,3 +223,12 @@ above mentioned approach could also be implemented manually, without tools like 
   and joins the tables.
 - Please note that no user is obliged to specify their sex, weight or age or keep these values up to date. 
   You may end up with missing data or wrong data in these columns.
+
+# Development
+
+```bash
+uv sync                    # install the package with the development tools
+uv run pytest              # run the tests (they use a simulated browser, no Strava account needed)
+uv run ruff check .        # lint
+uv run ruff format .       # format
+```
