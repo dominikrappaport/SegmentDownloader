@@ -16,7 +16,11 @@ from .constants import (
     FILENAME_STATE,
 )
 from .downloader import SegmentDownloader
-from .exceptions import SegmentDownloaderException
+from .exceptions import AccessBlockedException, SegmentDownloaderException
+
+# Exit code when Strava blocks access. The progress is saved; scripts can wait and
+# call the program again with --resume.
+EXIT_BLOCKED = 3
 
 
 def segment_id_type(value: str) -> str:
@@ -45,6 +49,17 @@ def category_list_type(valid_categories: List[str]) -> Callable[[str], List[str]
         return values
 
     return parse
+
+
+def non_negative_float(value: str) -> float:
+    """argparse type for a number >= 0."""
+    try:
+        number = float(value)
+    except ValueError:
+        number = -1
+    if number < 0:
+        raise argparse.ArgumentTypeError(f"invalid value: {value!r} (must be >= 0)")
+    return number
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -85,6 +100,23 @@ def build_parser() -> argparse.ArgumentParser:
         "--quiet",
         action="store_true",
         help="Only print warnings and errors, no progress.",
+    )
+    parser.add_argument(
+        "--wait",
+        type=non_negative_float,
+        default=0,
+        metavar="HOURS",
+        help="If Strava blocks access (rate limit, bot protection), wait up to "
+        "HOURS in total and retry automatically instead of stopping. Without it, "
+        f"the program saves the progress and exits with code {EXIT_BLOCKED}.",
+    )
+    parser.add_argument(
+        "--delay",
+        type=non_negative_float,
+        default=None,
+        metavar="SECONDS",
+        help="Pause between two requests to Strava (default: 1). Longer pauses "
+        "make blocks less likely.",
     )
     parser.add_argument(
         "--debug",
@@ -156,7 +188,11 @@ def main(argv: Optional[List[str]] = None) -> None:
             check_resume_arguments(
                 args.segment_id, args.filter_sex, args.filter_age, args.filter_weight
             )
-            leaderboard = SegmentDownloader.load_state(headless=args.headless)
+            leaderboard = SegmentDownloader.load_state(
+                headless=args.headless,
+                request_delay=args.delay,
+                max_wait=args.wait * 3600,
+            )
         else:
             leaderboard = SegmentDownloader(
                 args.segment_id,
@@ -164,6 +200,8 @@ def main(argv: Optional[List[str]] = None) -> None:
                 age_filters=args.filter_age or None,
                 weight_filters=args.filter_weight or None,
                 headless=args.headless,
+                request_delay=args.delay,
+                max_wait=args.wait * 3600,
             )
 
         with leaderboard:
@@ -181,6 +219,18 @@ def main(argv: Optional[List[str]] = None) -> None:
 
             try:
                 leaderboard.scrape_leaderboard()
+            except AccessBlockedException as exc:
+                if args.debug:
+                    save_debug_info(leaderboard)
+                print(
+                    f"{exc}\n"
+                    f"The progress is saved ({leaderboard.progress_description()}). "
+                    "Continue once Strava allows access again, e.g. in an hour:\n"
+                    f"  segment_downloader {leaderboard.segment_id} --resume\n"
+                    "or let the program wait and retry with --wait HOURS.",
+                    file=sys.stderr,
+                )
+                sys.exit(EXIT_BLOCKED)
             except SegmentDownloaderException:
                 if args.debug:
                     save_debug_info(leaderboard)
