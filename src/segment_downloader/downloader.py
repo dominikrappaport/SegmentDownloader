@@ -651,34 +651,104 @@ class SegmentDownloader:
 
         :param phase: The phase to read
 
+        :exception AccessBlockedException: If Strava refuses access or stops
+        delivering new data (see _fetch_new_entries)
         :exception SegmentDownloaderException: If the leaderboard can't be read or
         the state can't be saved"""
+        entries = self.leaderboard_data[phase.key]
+        seen = {entry_key(entry) for entry in entries}
+
         while True:
             if self.completed_page > 0 or self.completed_phase > 0:
                 time.sleep(self.request_delay)
 
-            data = self._wait_until_accessible(
-                lambda: self._fetch_leaderboard_page(phase, self.completed_page + 1)
+            page = self.completed_page + 1
+            new_entries, total = self._wait_until_accessible(
+                lambda page=page: self._fetch_new_entries(
+                    phase, page, len(entries), seen
+                )
             )
-            efforts = data["leaderboard"]
-            total = data.get("totalCount") or 0
 
-            entries = self.leaderboard_data[phase.key]
-            entries.extend(parse_effort(effort) for effort in efforts)
-            self.completed_page += 1
+            entries.extend(new_entries)
+            seen.update(entry_key(entry) for entry in new_entries)
+            self.completed_page = page
             self.save_state()
 
-            if efforts:
-                pages = math.ceil(total / len(efforts)) if total else "?"
+            if new_entries:
                 logger.info(
-                    "  page %d/%s: %d of %d entries",
-                    self.completed_page,
-                    pages,
+                    "  page %d: %d of %s entries",
+                    page,
                     len(entries),
+                    total if total is not None else "?",
+                )
+            if not new_entries or (total is not None and len(entries) >= total):
+                break
+
+    def _fetch_new_entries(
+        self, phase: Phase, page: int, read: int, seen: set
+    ) -> Tuple[LeaderBoardType, Optional[int]]:
+        """Fetch a page and return the entries not read yet and the total count.
+
+        Strava sometimes stops delivering data without an error: the next page is
+        empty although the leaderboard has more entries, or it repeats entries
+        already read. Both are treated as a block, so nothing is lost and the page
+        is requested again later. Single repeated entries (the leaderboard shifted
+        because someone set a new time meanwhile) are dropped.
+
+        :param phase: The filters to apply
+        :param page: The page number
+        :param read: The number of entries read so far in this phase
+        :param seen: The keys of the entries read so far in this phase
+        :return: The new entries (empty at the end of the leaderboard) and the total
+        number of entries (None if Strava doesn't say)
+
+        :exception AccessBlockedException: If Strava refuses access or delivers no
+        new data before the end of the leaderboard"""
+        data = self._fetch_leaderboard_page(phase, page)
+        total = data.get("totalCount")
+        total = int(total) if isinstance(total, (int, float)) else None
+        efforts = data["leaderboard"]
+
+        if not efforts:
+            if total is not None and read < total:
+                # The page size is at least the average of the pages read so far.
+                # A page beyond the last one is legitimately empty even if a few
+                # entries are missing: new times pushed them onto pages already
+                # read.
+                page_size = math.ceil(read / (page - 1)) if page > 1 else 0
+                last_page = math.ceil(total / page_size) if page_size else 0
+                if page <= last_page or page == 1:
+                    raise AccessBlockedException(
+                        f"no data on page {page} although only {read} of {total} "
+                        "entries have been read"
+                    )
+                logger.debug(
+                    "Page %d is empty after %d of %d entries: the leaderboard "
+                    "grew while reading it.",
+                    page,
+                    read,
                     total,
                 )
-            if not efforts or len(entries) >= total:
-                break
+            return [], total
+
+        new_entries = []
+        keys = set(seen)
+        for entry in map(parse_effort, efforts):
+            key = entry_key(entry)
+            if key not in keys:
+                keys.add(key)
+                new_entries.append(entry)
+        if not new_entries:
+            raise AccessBlockedException(
+                f"page {page} only repeats entries that have already been read"
+            )
+        if len(new_entries) < len(efforts):
+            logger.debug(
+                "Page %d repeats %d entries already read (the leaderboard shifted).",
+                page,
+                len(efforts) - len(new_entries),
+            )
+        return new_entries, total
 
     def _wait_until_accessible(self, action: Callable[[], T]) -> T:
         """Run an action; while Strava blocks access, wait and retry.

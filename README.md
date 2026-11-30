@@ -56,8 +56,11 @@ the CSV file has been written.
 ### When Strava blocks access
 
 The script recognises when Strava refuses access: a rate limit (HTTP 429), bot protection (HTTP 403 or an HTML
-page instead of leaderboard data), a server or gateway error (HTTP 5xx) or a failed request. It then stops
-without losing anything and tells you how far it got:
+page instead of leaderboard data), a server or gateway error (HTTP 5xx) or a failed request. It also recognises
+when Strava silently stops delivering data: the next page is empty although the leaderboard has more entries, or
+it only repeats entries already read. (Single repeated entries, caused by someone setting a new time while the
+leaderboard is being read, are simply dropped.) In all these cases the script stops without losing anything and
+tells you how far it got:
 
 ```
 Strava is blocking access (HTTP status 429).

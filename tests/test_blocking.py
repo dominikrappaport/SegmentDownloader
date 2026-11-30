@@ -207,3 +207,78 @@ def test_negative_values_are_rejected(option, capsys):
     with pytest.raises(SystemExit) as exc:
         cli.main([SEGMENT_ID, option, "-1"])
     assert exc.value.code == 2
+
+
+# --- Silent blocks: no new data instead of an HTTP error ------------------------
+
+
+@pytest.mark.parametrize("kind", ["empty_requests", "repeat_requests"])
+def test_no_new_data_is_a_block(fake_driver, capsys, kind):
+    assert run_cli() == 0
+    reference = read_csv()
+    os.remove(f"leaderboard_{SEGMENT_ID}.csv")
+
+    fake_driver.requests = []
+    setattr(fake_driver, kind, set(range(3, 100)))
+    assert run_cli() == cli.EXIT_BLOCKED
+    err = capsys.readouterr().err
+    expected = "no data on page 3" if kind == "empty_requests" else "only repeats"
+    assert expected in err
+    assert not os.path.exists(f"leaderboard_{SEGMENT_ID}.csv")
+    with open(downloader.FILENAME_STATE, encoding="utf-8") as file:
+        state = json.load(file)
+    # Pages 1 and 2 of the first phase are saved, nothing of the bad answers
+    assert (state["completed_phase"], state["completed_page"]) == (0, 2)
+    assert len(state["leaderboard_data"][0]["entries"]) == 50
+
+    setattr(fake_driver, kind, set())
+    fake_driver.requests = []
+    assert run_cli("--resume") == 0
+    assert read_csv() == reference
+
+
+def test_no_new_data_with_wait(fake_driver, sleeps):
+    assert run_cli() == 0
+    reference = read_csv()
+
+    fake_driver.requests = []
+    fake_driver.empty_requests = {3, 4}
+    assert run_cli("--wait", "1") == 0
+    assert waits(sleeps) == [300, 600]
+    assert read_csv() == reference
+
+
+def test_shifted_leaderboard_has_no_duplicates(fake_driver):
+    """Someone sets a new best time after page 1 was read: everyone moves down one
+    place, so page 2 starts with an entry already read."""
+    original = len(fake_driver.athletes)
+    fake_driver.shift_before = 2
+    assert run_cli() == 0
+    rows = read_csv()
+    ids = [row["Athlete ID"] for row in rows if row["Athlete ID"]]
+    assert len(ids) == len(set(ids))
+    # The new leader is on page 1, which had already been read
+    assert len(rows) == original
+    assert "New Leader" not in {row["Name"] for row in rows}
+
+
+def test_end_of_leaderboard_without_total_count(fake_driver):
+    assert run_cli() == 0
+    reference = read_csv()
+
+    fake_driver.omit_total = True
+    assert run_cli() == 0
+    assert read_csv() == reference
+
+
+def test_empty_last_page_is_still_a_block(fake_driver, capsys):
+    """130 entries = 6 pages: an empty page 6 is a block, not the end."""
+    fake_driver.empty_requests = {6}
+    assert run_cli() == cli.EXIT_BLOCKED
+    assert "no data on page 6 although only 125 of 130" in capsys.readouterr().err
+
+
+def test_empty_first_page_is_a_block(fake_driver, capsys):
+    fake_driver.empty_requests = {1}
+    assert run_cli() == cli.EXIT_BLOCKED
+    assert "no data on page 1" in capsys.readouterr().err
