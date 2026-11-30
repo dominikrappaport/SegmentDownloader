@@ -105,7 +105,7 @@ def _enter_otp(driver, wait):
     inputs = [i for i in driver.find_elements(*OTP_FORM_INPUTS) if i.is_displayed()]
     if len(inputs) == len(code):
         # One input field per digit
-        for field, digit in zip(inputs, code):
+        for field, digit in zip(inputs, code, strict=True):
             field.send_keys(digit)
     else:
         inputs[0].click()

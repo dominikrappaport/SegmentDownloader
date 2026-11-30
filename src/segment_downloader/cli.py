@@ -4,100 +4,196 @@ Written by Dominik Rappaport, dominik@rappaport.at, 2024
 """
 
 import argparse
+import logging
+import os
 import sys
-from typing import List, Optional
+from typing import Callable, List, Optional
 
-from .constants import CATEGORIES_AGE, CATEGORIES_SEX, CATEGORIES_WEIGHT
+from .constants import (
+    CATEGORIES_AGE,
+    CATEGORIES_SEX,
+    CATEGORIES_WEIGHT,
+    FILENAME_STATE,
+)
 from .downloader import SegmentDownloader
 from .exceptions import SegmentDownloaderException
 
 
-def validate_filter_values(
-    filter_values: Optional[str], valid_categories: List[str], filter_name: str
-) -> List[str]:
-    """Validate that filter values are valid according to the allowed categories.
+def segment_id_type(value: str) -> str:
+    """argparse type for a segment ID: a positive number, kept as a string."""
+    if not value.isdigit():
+        raise argparse.ArgumentTypeError(
+            f"invalid segment ID: {value!r} (must be a number)"
+        )
+    return value
 
-    :param filter_values: Comma-separated string of filter values
-    :param valid_categories: List of valid category values
-    :param filter_name: Name of the filter (for error messages)
-    :return: List of validated filter values
-    :raises SegmentDownloaderException: If any filter value is invalid
-    """
-    if not filter_values:
-        return []
 
-    values = [v.strip() for v in filter_values.split(",")]
-    invalid_values = [v for v in values if v not in valid_categories]
+def category_list_type(valid_categories: List[str]) -> Callable[[str], List[str]]:
+    """Return an argparse type for a comma-separated list of categories.
 
-    if invalid_values:
+    :param valid_categories: The allowed values
+    :return: A function converting the argument into a list of valid categories"""
+
+    def parse(value: str) -> List[str]:
+        values = [v.strip() for v in value.split(",") if v.strip()]
+        invalid_values = [v for v in values if v not in valid_categories]
+        if invalid_values:
+            raise argparse.ArgumentTypeError(
+                f"invalid value(s): {', '.join(invalid_values)}. "
+                f"Valid values are: {', '.join(valid_categories)}"
+            )
+        return values
+
+    return parse
+
+
+def build_parser() -> argparse.ArgumentParser:
+    """Create the parser for the command-line arguments."""
+    parser = argparse.ArgumentParser(description="Process a Strava segment.")
+    parser.add_argument(
+        "segment_id", type=segment_id_type, help="The segment ID (numerical value)"
+    )
+    parser.add_argument(
+        "--resume",
+        action="store_true",
+        help="Resume from the last saved state if available.",
+    )
+    parser.add_argument(
+        "--filter-sex",
+        type=category_list_type(CATEGORIES_SEX),
+        default=[],
+        help=f"Filter by sex. Comma-separated values from: {', '.join(CATEGORIES_SEX)}",
+    )
+    parser.add_argument(
+        "--filter-age",
+        type=category_list_type(CATEGORIES_AGE),
+        default=[],
+        help=f"Filter by age group. Comma-separated values from: {', '.join(CATEGORIES_AGE)}",
+    )
+    parser.add_argument(
+        "--filter-weight",
+        type=category_list_type(CATEGORIES_WEIGHT),
+        default=[],
+        help=f"Filter by weight group. Comma-separated values from: {', '.join(CATEGORIES_WEIGHT)}",
+    )
+    parser.add_argument(
+        "--headless",
+        action="store_true",
+        help="Run Firefox without a visible window.",
+    )
+    parser.add_argument(
+        "--quiet",
+        action="store_true",
+        help="Only print warnings and errors, no progress.",
+    )
+    parser.add_argument(
+        "--debug",
+        action="store_true",
+        help="Print debug messages and, if the download fails, save the page "
+        "(HTML, screenshot and a structure summary) to the directory 'debug'.",
+    )
+    return parser
+
+
+def check_resume_arguments(
+    segment_id: str,
+    sex_filters: List[str],
+    age_filters: List[str],
+    weight_filters: List[str],
+) -> None:
+    """Make sure the arguments given with --resume match the saved download.
+
+    :exception SegmentDownloaderException: If the segment ID or the filters differ
+    from the saved state"""
+    state = SegmentDownloader.read_state()
+
+    if state["segment_id"] != segment_id:
         raise SegmentDownloaderException(
-            f"Invalid {filter_name} filter value(s): {', '.join(invalid_values)}. "
-            f"Valid values are: {', '.join(valid_categories)}"
+            f"The saved download is for segment {state['segment_id']}, "
+            f"not {segment_id}."
         )
 
-    return values
+    for name, given, saved in (
+        ("sex", sex_filters, state["sex_filters"]),
+        ("age", age_filters, state["age_filters"]),
+        ("weight", weight_filters, state["weight_filters"]),
+    ):
+        if given and given != saved:
+            raise SegmentDownloaderException(
+                f"The {name} filter can't be changed when resuming "
+                f"(saved: {', '.join(saved)})."
+            )
 
 
-def main() -> None:
+def save_debug_info(leaderboard: SegmentDownloader) -> None:
+    """Save the current page for debugging and tell the user what was saved."""
+    files = leaderboard.save_debug_info()
+    if files:
+        print(
+            "Saved debug information: " + ", ".join(files) + "\n"
+            "summary.txt contains the page structure without athlete names. "
+            "page.html and screenshot.png also contain athlete names and your "
+            "account details; review them before sharing.",
+            file=sys.stderr,
+        )
+
+
+def main(argv: Optional[List[str]] = None) -> None:
     """Main function to download the leaderboard data."""
+    args = build_parser().parse_args(argv)
+
+    logging.basicConfig(
+        level=logging.WARNING if args.quiet else logging.INFO,
+        format="%(message)s",
+        stream=sys.stderr,
+    )
+    if args.debug:
+        # Only this package: Selenium's debug output would drown everything else
+        logging.getLogger("segment_downloader").setLevel(logging.DEBUG)
+
     try:
-        parser = argparse.ArgumentParser(description="Process a Strava segment.")
-        parser.add_argument(
-            "segment_id", type=int, help="The segment ID (numerical value)"
-        )
-        parser.add_argument(
-            "--resume",
-            action="store_true",
-            help="Resume from the last saved state if available.",
-        )
-        parser.add_argument(
-            "--filter-sex",
-            type=str,
-            help=f"Filter by sex. Comma-separated values from: {', '.join(CATEGORIES_SEX)}",
-        )
-        parser.add_argument(
-            "--filter-age",
-            type=str,
-            help=f"Filter by age group. Comma-separated values from: {', '.join(CATEGORIES_AGE)}",
-        )
-        parser.add_argument(
-            "--filter-weight",
-            type=str,
-            help=f"Filter by weight group. Comma-separated values from: {', '.join(CATEGORIES_WEIGHT)}",
-        )
-
-        args = parser.parse_args()
-
-        # Validate filter arguments
-        sex_filters = validate_filter_values(args.filter_sex, CATEGORIES_SEX, "sex")
-        age_filters = validate_filter_values(args.filter_age, CATEGORIES_AGE, "age")
-        weight_filters = validate_filter_values(
-            args.filter_weight, CATEGORIES_WEIGHT, "weight"
-        )
-
-        leaderboard: SegmentDownloader = (
-            SegmentDownloader.load_state()
-            if args.resume
-            else SegmentDownloader(
-                str(args.segment_id),
-                sex_filters=sex_filters if sex_filters else None,
-                age_filters=age_filters if age_filters else None,
-                weight_filters=weight_filters if weight_filters else None,
+        if args.resume:
+            check_resume_arguments(
+                args.segment_id, args.filter_sex, args.filter_age, args.filter_weight
             )
-        )
+            leaderboard = SegmentDownloader.load_state(headless=args.headless)
+        else:
+            leaderboard = SegmentDownloader(
+                args.segment_id,
+                sex_filters=args.filter_sex or None,
+                age_filters=args.filter_age or None,
+                weight_filters=args.filter_weight or None,
+                headless=args.headless,
+            )
 
-        # Print filter information
-        if sex_filters or age_filters or weight_filters:
+        with leaderboard:
+            # Print filter information
+            if (
+                leaderboard.sex_filters != CATEGORIES_SEX
+                or leaderboard.age_filters != CATEGORIES_AGE
+                or leaderboard.weight_filters != CATEGORIES_WEIGHT
+            ):
+                print(
+                    f"Applying filters - Sex: {leaderboard.sex_filters}, "
+                    f"Age: {leaderboard.age_filters}, "
+                    f"Weight: {leaderboard.weight_filters}"
+                )
+
+            try:
+                leaderboard.scrape_leaderboard()
+            except SegmentDownloaderException:
+                if args.debug:
+                    save_debug_info(leaderboard)
+                raise
+    except KeyboardInterrupt:
+        # The state is saved after every page, so there is nothing to save here.
+        if os.path.exists(FILENAME_STATE):
             print(
-                f"Applying filters - Sex: {sex_filters or 'all'}, "
-                f"Age: {age_filters or 'all'}, Weight: {weight_filters or 'all'}"
+                "\nInterrupted. Continue the download with --resume.", file=sys.stderr
             )
-
-        try:
-            leaderboard.scrape_leaderboard()
-        except KeyboardInterrupt:
-            leaderboard.save_state()
-            sys.exit(0)
+        else:
+            print("\nInterrupted before the first page was saved.", file=sys.stderr)
+        sys.exit(0)
     except SegmentDownloaderException as exc:
         print(f"Error: {exc}", file=sys.stderr)
         sys.exit(1)

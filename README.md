@@ -49,6 +49,10 @@ To make the script work in such a condition, the user can interrupt the script u
 and continue another day. With the switch `--resume` it continues where it left off. Obviously that
 may introduce inconsistencies in the data as the leaderboard may have changed in the meantime.
 
+The progress is saved to the file `state.json` after every page, so `--resume` also works after the
+script stopped because of an error (e.g. a rate limit or a network problem). The file is removed once
+the CSV file has been written.
+
 Furthermore, Strava enforces a rate limit to prevent people from accessing their site too frequently. Again, that 
 works against us. If that rate limit kicks in, the website freezes in state "Loading". The script will typically 
 throw the following error message:
@@ -117,7 +121,21 @@ segment_downloader 12345678
 ```
 
 The script will download the leaderboard of the segment with the ID 12345678. It creates a CSV file with 
-the name `leaderboard_12345678.csv`.
+the name `leaderboard_12345678.csv`. While downloading, it prints its progress (phase and page); use
+`--quiet` to only see warnings and errors. With `--headless`, Firefox runs without a visible window,
+e.g. on a server.
+
+If the download fails, run it again with `--debug`. It prints more details and saves the last answer of
+Strava's leaderboard endpoint (`api_response.json`) and the page as the browser saw it to the directory
+`debug`: `summary.txt` (the page structure without athlete names),
+`page.html` and `screenshot.png`. The last two contain athlete names and your account details, so review
+them before sharing.
+
+If the cookies have expired, the script stops with an error message. Run `segment_downloader_authenticate`
+again in that case.
+
+If your Strava account uses one-time codes instead of a password, `segment_downloader_authenticate` asks
+for the code Strava sent to your email address.
 
 You can interrupt the script at any time using Ctrl+C as described above the paragraph
 [Challenges that come with screen scraping](#challenges-that-come-with-screen-scraping). 
@@ -165,14 +183,15 @@ bash segment_downloader 12345678 --filter-sex "Men" --filter-age "25 to 34,35 to
 - If no filters are specified, all categories are downloaded (default behavior)
 - Multiple values for each filter can be specified using comma-separated lists
 - The script validates filter values and will show an error if invalid values are provided
-- Filters are saved in the state file, so the `--resume` option will continue with the same filters
+- Filters are saved in the state file, so the `--resume` option will continue with the same filters.
+  Passing different filters or a different segment ID together with `--resume` is rejected.
 
 ## Usage with large segments
 
 To work around Strava's rate limit we recommend the following strategy:
 
-1. Download the segment in smaller chunks. At the moment, the script throws an error message when it gets blocked by Strava and the
-   effort to download was in vain.
+1. Download the segment in smaller chunks. When Strava blocks the script, it stops with an error message. The pages downloaded
+   so far are kept in `state.json`, so you can continue later with `--resume`.
 2. You can use Ctrl+C and then the `resume` option to interrupt and resume the download. Then, possibly interrupt again and resume again etc.
 3. This can be automated with a tool like `gtimeout`. The following example illustrates how to download a large segment in junks of 10 minutes.
 
@@ -192,15 +211,21 @@ For very large segments, using demographic filters can dramatically reduce downl
 segment_downloader 12345678 --filter-sex "Men" --filter-age "25 to 34,35 to 44"
 ```
 
-Note: By default `gtimeout` repeats the signal if the script doesn't exit instantly. As we catch SIGINT and save the data, sending the signal
-a second time breaks the script. That will hopefully be fixed in the future. In the meantime, we use the `-f` option to prevent that. Of course
-above mentioned approach could also be implemented manually, without tools like gtimeout.
+Note: The progress is saved after every page, so a second SIGINT (e.g. from `gtimeout` without `-f`) loses at most the
+page being downloaded. Of course above mentioned approach could also be implemented manually, without tools like gtimeout.
 
 # Notes and Warnings
 
-- The script uses the Firefox browser and expects the Strava page to be in English. It may fail if
-  the pages are in a different language because we identify for examples buttons or the categories
-  with their labels.
+- The script uses the Firefox browser with your Strava login. It opens the segment page and then
+  requests the leaderboard data from the same endpoint Strava's page uses
+  (`/frontend/segments/<id>/leaderboard`), page by page and once per category, with a short pause between
+  requests to stay below Strava's rate limit. If Strava's rate limit is hit anyway, the script stops; continue
+  later with `--resume`.
+- Columns of the CSV file: Position, Rank (Strava's rank, ties share a rank), Name, Date (YYYY-MM-DD),
+  Speed (km/h), Heart rate (bpm), Power (W, only when measured with a power meter), VAM (m/h),
+  Time, Sex, Age group, Weight group, Athlete ID, Activity ID. Values are independent of your account's units.
+- Categories that Strava doesn't offer for a segment (e.g. "19 and under") are skipped; the athletes of that
+  category then have no age or weight group in the CSV file. Only kg weight classes are supported.
 - The script tries to compile a single leaderboard list with all data in one table. In Strava for
   example age groups, sex and weight groups are not included in the full table. You can only
   see if a user is male or female if the leaderboard entry is displayed when the respective filter
@@ -208,3 +233,12 @@ above mentioned approach could also be implemented manually, without tools like 
   and joins the tables.
 - Please note that no user is obliged to specify their sex, weight or age or keep these values up to date. 
   You may end up with missing data or wrong data in these columns.
+
+# Development
+
+```bash
+uv sync                    # install the package with the development tools
+uv run pytest              # run the tests (they use a simulated browser, no Strava account needed)
+uv run ruff check .        # lint
+uv run ruff format .       # format
+```

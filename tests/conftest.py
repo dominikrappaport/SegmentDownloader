@@ -1,0 +1,24 @@
+import pytest
+
+from segment_downloader import downloader
+
+from .fake_driver import FakeDriver, make_athletes
+
+
+@pytest.fixture(autouse=True)
+def in_tmp_path(tmp_path, monkeypatch):
+    """Run every test in its own directory (state, cookie and CSV files)."""
+    monkeypatch.chdir(tmp_path)
+
+
+@pytest.fixture
+def fake_driver(monkeypatch):
+    """Replace the browser with a simulated Strava leaderboard of 130 athletes."""
+    driver = FakeDriver(make_athletes(130))
+    monkeypatch.setattr(
+        downloader.SegmentDownloader,
+        "_create_driver",
+        staticmethod(lambda headless=False: driver),
+    )
+    monkeypatch.setattr(downloader, "REQUEST_DELAY", 0)
+    return driver
