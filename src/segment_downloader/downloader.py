@@ -6,12 +6,18 @@ Written by Dominik Rappaport, dominik@rappaport.at, 2024
 
 import csv
 import pickle
-import time
 from typing import Dict, List, Optional, Tuple
 
 from selenium import webdriver
-from selenium.common.exceptions import NoSuchElementException, WebDriverException
+from selenium.common.exceptions import (
+    NoSuchElementException,
+    TimeoutException,
+    WebDriverException,
+)
 from selenium.webdriver.common.by import By
+from selenium.webdriver.remote.webelement import WebElement
+from selenium.webdriver.support import expected_conditions as EC
+from selenium.webdriver.support.ui import WebDriverWait
 
 from .constants import (
     CATEGORIES_AGE,
@@ -24,6 +30,64 @@ from .exceptions import SegmentDownloaderException
 
 LeaderBoardType = List[Dict[str, Optional[str]]]
 LeaderBoardFilterType = Tuple[Optional[str], Optional[str], Optional[str]]
+
+# Maximum time (in seconds) to wait for Strava to load a page or apply a filter
+TIMEOUT = 30
+
+# The fields scraped from the leaderboard table. Together they identify an entry
+# when matching the overall leaderboard against the category leaderboards.
+SCRAPED_FIELDS = ("Name", "Date", "Speed", "Heart rate", "Power", "VAM", "Time")
+
+# JavaScript returning the texts of the leaderboard table in a single round trip
+# instead of one WebDriver call per cell.
+READ_TABLE_SCRIPT = """
+const results = document.getElementById("results");
+const table = results && results.querySelector(":scope > table");
+if (!table) {
+    return null;
+}
+const texts = (row, cell) =>
+    Array.from(row.querySelectorAll(":scope > " + cell), (c) => c.innerText.trim());
+const head = table.querySelector(":scope > thead > tr");
+return {
+    head: head ? texts(head, "th") : [],
+    rows: Array.from(table.querySelectorAll(":scope > tbody > tr"), (r) => texts(r, "td")),
+};
+"""
+
+
+def entry_key(entry: Dict[str, Optional[str]]) -> Tuple[Optional[str], ...]:
+    """Return a hashable key identifying a leaderboard entry."""
+    return tuple(entry[field] for field in SCRAPED_FIELDS)
+
+
+def parse_row(cells: List[str], is_climb: bool) -> Dict[str, Optional[str]]:
+    """Convert the cell texts of a leaderboard row into an entry.
+
+    :param cells: The texts of the row's cells
+    :param is_climb: Whether the leaderboard has a VAM column
+    :return: The leaderboard entry
+
+    :exception IndexError: If the row has fewer cells than expected"""
+    hr_column = cells[4]
+    power_column = cells[5]
+
+    if is_climb:
+        vam: Optional[str] = cells[6].replace(",", "")
+        time_to_finish = cells[7]
+    else:
+        vam = None
+        time_to_finish = cells[6]
+
+    return {
+        "Name": cells[1],
+        "Date": cells[2],
+        "Speed": cells[3][:-5],
+        "Heart rate": hr_column[:-4] if hr_column != "-" else None,
+        "Power": power_column[:-14] if power_column.endswith("Power Meter") else None,
+        "VAM": vam,
+        "Time": time_to_finish,
+    }
 
 
 class SegmentDownloader:
@@ -128,12 +192,10 @@ class SegmentDownloader:
         :exception SegmentDownloaderException: If the segment page can't be retrieved"""
         try:
             self.driver.get(f"https://www.strava.com/segments/{self.segment_id}")
-            time.sleep(3)
+            self.__wait_for_results()
 
             if self.completed_page > 0:
                 self.__go_to_leaderboard_page()
-
-                time.sleep(3)
         except WebDriverException as exc:
             raise SegmentDownloaderException(
                 f"Can't retrieve the segment page "
@@ -159,7 +221,49 @@ class SegmentDownloader:
             f'document.getElementById("results").getElementsByClassName("next_page")'
             f"[0].children[0].setAttribute('href', '{new_href}')"
         )
-        button.click()
+        self.__click_and_wait_for_results(button)
+
+    def __wait_for_results(self) -> None:
+        """Wait until the leaderboard table is present.
+
+        Times out silently: if there is no table, reading it reports the error."""
+        try:
+            WebDriverWait(self.driver, TIMEOUT).until(
+                EC.presence_of_element_located(
+                    (By.XPATH, '//*[@id="results"]/table/tbody/tr')
+                )
+            )
+        except TimeoutException:
+            pass
+
+    def __click_and_wait_for_results(self, element: WebElement) -> None:
+        """Click an element that reloads the leaderboard and wait for the new table.
+
+        Strava replaces the table when changing pages or filters, so the old table
+        becoming stale signals that the new one has been loaded.
+
+        :exception TimeoutException: If the leaderboard doesn't reload in time"""
+        old_rows = self.driver.find_elements(
+            By.XPATH, '//*[@id="results"]/table/tbody/tr'
+        )
+        element.click()
+        if old_rows:
+            WebDriverWait(self.driver, TIMEOUT).until(EC.staleness_of(old_rows[0]))
+        self.__wait_for_results()
+
+    def __click_when_clickable(self, by: str, value: str) -> None:
+        """Wait until an element is clickable and click it."""
+        WebDriverWait(self.driver, TIMEOUT).until(
+            EC.element_to_be_clickable((by, value))
+        ).click()
+
+    def __click_filter(self, by: str, value: str) -> None:
+        """Wait until a filter option is clickable, click it and wait for the
+        filtered leaderboard."""
+        element = WebDriverWait(self.driver, TIMEOUT).until(
+            EC.element_to_be_clickable((by, value))
+        )
+        self.__click_and_wait_for_results(element)
 
     def __read_table(self) -> LeaderBoardType:
         """Read the current page's result table.
@@ -167,58 +271,20 @@ class SegmentDownloader:
         :return: A list of dictionaries with the leaderboard's current page's data
 
         :exception SegmentDownloaderException: If the table can't be read"""
-        leaderboard_data: LeaderBoardType = []
-
         try:
-            rows = self.driver.find_elements(
-                By.XPATH, '//*[@id="results"]/table/tbody/tr'
-            )
-            heads = self.driver.find_elements(
-                By.XPATH, '//*[@id="results"]/table/thead/tr'
-            )
+            table = self.driver.execute_script(READ_TABLE_SCRIPT)
+            if table is None:
+                raise IndexError("no leaderboard table found")
 
-            if (
-                not rows[0].find_element(By.XPATH, ".//td[1]").text
-                == "No results found"
-            ):
-                is_climb = heads[0].find_element(By.XPATH, ".//th[7]").text == "VAM"
+            rows: List[List[str]] = table["rows"]
+            head: List[str] = table["head"]
 
-                for row in rows:
-                    name = row.find_element(By.XPATH, ".//td[2]").text
+            if rows[0][0] == "No results found":
+                return []
 
-                    date = row.find_element(By.XPATH, ".//td[3]").text
-                    speed = row.find_element(By.XPATH, ".//td[4]").text[:-5]
+            is_climb = len(head) > 6 and head[6] == "VAM"
 
-                    fifth_column = row.find_element(By.XPATH, ".//td[5]").text
-                    hr = fifth_column[:-4] if fifth_column != "-" else None
-
-                    sixth_column = row.find_element(By.XPATH, ".//td[6]").text
-                    power = (
-                        sixth_column[:-14]
-                        if sixth_column.endswith("Power Meter")
-                        else None
-                    )
-
-                    if is_climb:
-                        vam = row.find_element(By.XPATH, ".//td[7]").text.replace(
-                            ",", ""
-                        )
-                        time_to_finish = row.find_element(By.XPATH, ".//td[8]").text
-                    else:
-                        time_to_finish = row.find_element(By.XPATH, ".//td[7]").text
-                        vam = None
-
-                    leaderboard_data.append(
-                        {
-                            "Name": name,
-                            "Date": date,
-                            "Speed": speed,
-                            "Heart rate": hr,
-                            "Power": power,
-                            "VAM": vam,
-                            "Time": time_to_finish,
-                        }
-                    )
+            return [parse_row(cells, is_climb) for cells in rows]
         except WebDriverException as exc:
             raise SegmentDownloaderException(
                 f"Can't read the leaderboard table ({exc.msg})."
@@ -227,8 +293,6 @@ class SegmentDownloader:
             raise SegmentDownloaderException(
                 f"Can't read the leaderboard table ({exc}). Either Strava changed the document structure or, more likely, an invalid segment ID was provided."
             ) from exc
-
-        return leaderboard_data
 
     def __read_full_tables(self, filters: Dict[str, str]) -> None:
         """Read the full table
@@ -254,8 +318,8 @@ class SegmentDownloader:
 
                 self.completed_page += 1
 
-                self.driver.find_element(By.LINK_TEXT, "→").click()
-                time.sleep(5)
+                next_button = self.driver.find_element(By.LINK_TEXT, "→")
+                self.__click_and_wait_for_results(next_button)
             except NoSuchElementException:
                 break
             except WebDriverException as exc:
@@ -266,26 +330,20 @@ class SegmentDownloader:
     def __apply_filters(self, filters: Dict[str, str]) -> None:
         """Apply the filters to the leaderboard view."""
         if "age" in filters:
-            self.driver.find_element(
+            self.__click_when_clickable(
                 By.CSS_SELECTOR, ".list-unstyled:nth-child(5) .expand"
-            ).click()
-            time.sleep(3)
-            self.driver.find_element(By.LINK_TEXT, filters["age"]).click()
-            time.sleep(3)
+            )
+            self.__click_filter(By.LINK_TEXT, filters["age"])
         if "weight" in filters:
-            self.driver.find_element(
+            self.__click_when_clickable(
                 By.CSS_SELECTOR, ".list-unstyled:nth-child(6) .expand"
-            ).click()
-            time.sleep(3)
-            self.driver.find_element(By.LINK_TEXT, filters["weight"]).click()
-            time.sleep(3)
+            )
+            self.__click_filter(By.LINK_TEXT, filters["weight"])
         if "sex" in filters:
-            self.driver.find_element(
+            self.__click_when_clickable(
                 By.CSS_SELECTOR, ".text-nowrap:nth-child(4) .btn"
-            ).click()
-            time.sleep(3)
-            self.driver.find_element(By.LINK_TEXT, filters["sex"]).click()
-            time.sleep(3)
+            )
+            self.__click_filter(By.LINK_TEXT, filters["sex"])
 
     def __scrape_current_leaderboard(
         self, filters: Dict[str, str], phase_counter: int
@@ -365,30 +423,37 @@ class SegmentDownloader:
             ) from exc
 
     def __add_attributes(self) -> None:
-        """Add the attributes to the leaderboard data."""
+        """Add the attributes to the leaderboard data.
+
+        The categories are looked up in dictionaries built once from the category
+        leaderboards, so this runs in linear time."""
+        age_index: Dict[Tuple[Optional[str], ...], Tuple[str, str]] = {}
+        weight_index: Dict[Tuple[Optional[str], ...], Tuple[str, str]] = {}
+
+        for s in CATEGORIES_SEX:
+            for a in CATEGORIES_AGE:
+                for entry in self.leaderboard_data[(s, a, None)]:
+                    age_index.setdefault(entry_key(entry), (s, a))
+            for w in CATEGORIES_WEIGHT:
+                for entry in self.leaderboard_data[(s, None, w)]:
+                    weight_index.setdefault(entry_key(entry), (s, w))
+
         for i, entry in enumerate(self.leaderboard_data[(None, None, None)]):
-            c_s: Optional[str] = None
-            c_w: Optional[str] = None
-            c_a: Optional[str] = None
+            key = entry_key(entry)
+            sex_age = age_index.get(key)
+            sex_weight = weight_index.get(key)
 
-            for s in CATEGORIES_SEX:
-                for a in CATEGORIES_AGE:
-                    if entry in self.leaderboard_data[(s, a, None)]:
-                        c_s = s
-                        c_a = a
-                        break
+            if sex_weight is not None:
+                sex: Optional[str] = sex_weight[0]
+            elif sex_age is not None:
+                sex = sex_age[0]
+            else:
+                sex = None
 
-            for s in CATEGORIES_SEX:
-                for w in CATEGORIES_WEIGHT:
-                    if entry in self.leaderboard_data[(s, None, w)]:
-                        c_s = s
-                        c_w = w
-                        break
-
-            self.leaderboard_data[(None, None, None)][i]["Age group"] = c_a
-            self.leaderboard_data[(None, None, None)][i]["Weight group"] = c_w
-            self.leaderboard_data[(None, None, None)][i]["Sex"] = c_s
-            self.leaderboard_data[(None, None, None)][i]["Position"] = str(i + 1)
+            entry["Age group"] = sex_age[1] if sex_age is not None else None
+            entry["Weight group"] = sex_weight[1] if sex_weight is not None else None
+            entry["Sex"] = sex
+            entry["Position"] = str(i + 1)
 
     def __write_to_csv(self) -> None:
         """Write the data to a CSV file.
