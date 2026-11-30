@@ -1,4 +1,4 @@
-"""Tests for parsing leaderboard rows and assigning categories."""
+"""Tests for converting Strava's leaderboard entries and assigning categories."""
 
 import pytest
 
@@ -9,61 +9,94 @@ from segment_downloader.constants import (
     CATEGORIES_WEIGHT,
 )
 
+# An entry as Strava's page embeds it (taken from a real segment page)
+EFFORT = {
+    "rank": 1,
+    "avatar": "https://example.invalid/large.jpg",
+    "badge": "premium",
+    "displayName": "C. Braque",
+    "athleteId": 9551825,
+    "athleteIdStr": "9551825",
+    "startDateLocal": "2023-09-03T15:57:38Z",
+    "effortId": 3133461710158502400,
+    "activityId": 9776992309,
+    "activityIdStr": "9776992309",
+    "isPrivateEffort": False,
+    "avgSpeed": 7.246248462484624,
+    "avgHr": None,
+    "avgWatts": 313.7770080566406,
+    "showWattsIcon": True,
+    "vam": 1096.3837638376385,
+    "elapsedTime": 813,
+}
+
+
+def test_parse_effort_matches_strava_page():
+    # Strava shows: 26.1 km/h, no HR, 314 W (power meter), VAM 1,096, 13:33
+    assert d.parse_effort(EFFORT) == {
+        "Rank": "1",
+        "Name": "C. Braque",
+        "Date": "2023-09-03",
+        "Speed": "26.1",
+        "Heart rate": None,
+        "Power": "314",
+        "VAM": "1096",
+        "Time": "13:33",
+        "Athlete ID": "9551825",
+        "Activity ID": "9776992309",
+    }
+
+
+def test_parse_effort_estimated_power_and_missing_values():
+    effort = {
+        **EFFORT,
+        "avgHr": 152.68699645996094,
+        "showWattsIcon": False,
+        "vam": None,
+        "elapsedTime": 3725,
+    }
+    row = d.parse_effort(effort)
+    assert (row["Heart rate"], row["Power"], row["VAM"], row["Time"]) == (
+        "153",
+        None,
+        None,
+        "1:02:05",
+    )
+
+
+def test_parse_effort_snake_case():
+    snake = {
+        "display_name": "X",
+        "athlete_id": 5,
+        "avg_speed": 10.0,
+        "elapsed_time": 59,
+        "show_watts_icon": True,
+        "avg_watts": 100.4,
+    }
+    row = d.parse_effort(d.camelize(snake))
+    assert row["Name"] == "X" and row["Athlete ID"] == "5"
+    assert (row["Speed"], row["Time"], row["Power"]) == ("36.0", "0:59", "100")
+
 
 @pytest.mark.parametrize(
-    "text, expected",
-    [
-        ("30.5 km/h", "30.5"),
-        ("18.9 mi/h", "18.9"),
-        ("150 bpm", "150"),
-        ("1,050 W Power Meter", "1050"),
-        ("1,234", "1234"),
-        ("-", None),
-        ("", None),
-    ],
+    "seconds, expected", [(0, "0:00"), (59, "0:59"), (813, "13:33"), (3600, "1:00:00")]
 )
-def test_parse_number(text, expected):
-    assert d.parse_number(text) == expected
+def test_format_duration(seconds, expected):
+    assert d.format_duration(seconds) == expected
 
 
-def test_parse_row_climb():
-    cells = [
-        "1",
-        "Jane Doe",
-        "Nov 1, 2026",
-        "12.3 km/h",
-        "171 bpm",
-        "312 W Power Meter",
-        "1,456",
-        "12:34",
-    ]
-    assert d.parse_row(cells, is_climb=True) == {
-        "Name": "Jane Doe",
-        "Date": "Nov 1, 2026",
-        "Speed": "12.3",
-        "Heart rate": "171",
-        "Power": "312",
-        "VAM": "1456",
-        "Time": "12:34",
+def test_phase_query():
+    assert d.Phase().query == {"gender": "overall", "filter_type": "all"}
+    assert d.Phase(sex="Women", age="75+").query == {
+        "gender": "female",
+        "filter_type": "age_group",
+        "filter_value": "75_plus",
     }
-
-
-def test_parse_row_flat_without_heart_rate_and_estimated_power():
-    cells = ["2", "John Doe", "Oct 3, 2026", "40.1 km/h", "-", "280 W", "3:21"]
-    assert d.parse_row(cells, is_climb=False) == {
-        "Name": "John Doe",
-        "Date": "Oct 3, 2026",
-        "Speed": "40.1",
-        "Heart rate": None,
-        "Power": None,
-        "VAM": None,
-        "Time": "3:21",
+    assert d.Phase(sex="Men", weight="54 kg and under").query == {
+        "gender": "male",
+        "filter_type": "weight_class",
+        "filter_value": "0_54",
     }
-
-
-def test_parse_row_too_few_cells():
-    with pytest.raises(IndexError):
-        d.parse_row(["1", "Jane Doe"], is_climb=False)
 
 
 def test_build_phases():
@@ -79,12 +112,9 @@ def test_build_phases():
 
 def make_entry(i):
     return {
-        "Name": f"A{i}",
-        "Date": "d",
-        "Speed": "1",
-        "Heart rate": None,
-        "Power": None,
-        "VAM": None,
+        "Name": "Same Name" if i < 2 else f"A{i}",
+        "Athlete ID": None if i == 7 else str(i),
+        "Activity ID": str(10_000 + i),
         "Time": str(i),
     }
 

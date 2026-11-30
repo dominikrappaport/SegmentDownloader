@@ -20,5 +20,5 @@ def fake_driver(monkeypatch):
         "_create_driver",
         staticmethod(lambda headless=False: driver),
     )
-    monkeypatch.setattr(downloader, "TIMEOUT", 0.2)
+    monkeypatch.setattr(downloader, "REQUEST_DELAY", 0)
     return driver

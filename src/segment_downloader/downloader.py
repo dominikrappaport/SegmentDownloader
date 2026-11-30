@@ -1,45 +1,45 @@
 """Download the full leaderboard for a given Strava segment including the categorical
 information and write the results in a CSV file.
 
+Strava's segment page loads the leaderboard from a JSON endpoint. The logged-in
+browser queries that endpoint directly, page by page and once per category, and
+the results are joined into a single table.
+
 Written by Dominik Rappaport, dominik@rappaport.at, 2024
 """
 
 import csv
 import json
 import logging
+import math
 import os
 import pickle
-import re
+import time
 from dataclasses import dataclass
 from typing import Any, Dict, List, Optional, Tuple
-from urllib.parse import parse_qs, urlencode, urlsplit, urlunsplit
+from urllib.parse import urlencode, urlsplit
 
 from selenium import webdriver
-from selenium.common.exceptions import (
-    NoSuchElementException,
-    TimeoutException,
-    WebDriverException,
-)
-from selenium.webdriver.common.by import By
+from selenium.common.exceptions import WebDriverException
 from selenium.webdriver.firefox.options import Options as FirefoxOptions
-from selenium.webdriver.remote.webelement import WebElement
-from selenium.webdriver.support import expected_conditions as EC
-from selenium.webdriver.support.ui import WebDriverWait
 
 from .constants import (
+    AGE_GROUP_FILTER_VALUES,
     CATEGORIES_AGE,
     CATEGORIES_SEX,
     CATEGORIES_WEIGHT,
     FILENAME_COOKIES,
     FILENAME_STATE,
     FILENAME_STATE_LEGACY,
+    GENDER_FILTER_VALUES,
+    WEIGHT_CLASS_FILTER_VALUES,
 )
 from .exceptions import SegmentDownloaderException
 
 LeaderBoardType = List[Dict[str, Optional[str]]]
 LeaderBoardFilterType = Tuple[Optional[str], Optional[str], Optional[str]]
 
-STATE_VERSION = 1
+STATE_VERSION = 2
 STATE_KEYS = (
     "segment_id",
     "sex_filters",
@@ -53,11 +53,59 @@ STATE_KEYS = (
 logger = logging.getLogger(__name__)
 
 # The "hl" parameter makes Strava use English regardless of the account's or the
-# browser's language. Parsing the table and selecting filters by their link texts
-# rely on that.
+# browser's language.
 SEGMENT_URL = "https://www.strava.com/segments/{segment_id}?hl=en-US"
+LEADERBOARD_API_PATH = "/frontend/segments/{segment_id}/leaderboard"
 # Logged-out users are redirected from this page to the login page.
 LOGIN_CHECK_URL = "https://www.strava.com/dashboard"
+
+# Seconds to wait between two requests to the leaderboard endpoint, to stay
+# below Strava's rate limit
+REQUEST_DELAY = 1.0
+# Maximum time (in seconds) for one request to the leaderboard endpoint
+TIMEOUT = 60
+
+# The columns of the CSV file
+FIELD_NAMES = [
+    "Position",
+    "Rank",
+    "Name",
+    "Date",
+    "Speed",
+    "Heart rate",
+    "Power",
+    "VAM",
+    "Time",
+    "Sex",
+    "Age group",
+    "Weight group",
+    "Athlete ID",
+    "Activity ID",
+]
+
+# JavaScript fetching a URL with the browser's session (cookies) and returning the
+# HTTP status and the response body. Used with execute_async_script: the last
+# argument is the callback.
+FETCH_SCRIPT = """
+const url = arguments[0];
+const done = arguments[arguments.length - 1];
+fetch(url, {credentials: "same-origin", headers: {"Accept": "application/json"}})
+    .then((response) => response.text().then((body) => done({status: response.status, body})))
+    .catch((error) => done({status: 0, body: String(error)}));
+"""
+
+# JavaScript returning the page data Next.js embedded in the segment page, or null
+PAGE_PROPS_SCRIPT = """
+const element = document.getElementById("__NEXT_DATA__");
+if (!element) {
+    return null;
+}
+try {
+    return JSON.stringify(JSON.parse(element.textContent).props.pageProps);
+} catch (error) {
+    return null;
+}
+"""
 
 # JavaScript summarising the page structure for debugging. It lists tables,
 # elements that look like parts of a leaderboard, buttons, links that look like
@@ -125,33 +173,6 @@ frames.forEach((f) => lines.push(describe(f) + "  src: " + f.getAttribute("src")
 return lines.join("\\n");
 """
 
-# Matches a number such as "30.5", "150" or "1,234"
-NUMBER_PATTERN = re.compile(r"\d[\d,]*(?:\.\d+)?")
-
-# Maximum time (in seconds) to wait for Strava to load a page or apply a filter
-TIMEOUT = 30
-
-# The fields scraped from the leaderboard table. Together they identify an entry
-# when matching the overall leaderboard against the category leaderboards.
-SCRAPED_FIELDS = ("Name", "Date", "Speed", "Heart rate", "Power", "VAM", "Time")
-
-# JavaScript returning the texts of the leaderboard table in a single round trip
-# instead of one WebDriver call per cell.
-READ_TABLE_SCRIPT = """
-const results = document.getElementById("results");
-const table = results && results.querySelector(":scope > table");
-if (!table) {
-    return null;
-}
-const texts = (row, cell) =>
-    Array.from(row.querySelectorAll(":scope > " + cell), (c) => c.innerText.trim());
-const head = table.querySelector(":scope > thead > tr");
-return {
-    head: head ? texts(head, "th") : [],
-    rows: Array.from(table.querySelectorAll(":scope > tbody > tr"), (r) => texts(r, "td")),
-};
-"""
-
 
 @dataclass(frozen=True)
 class Phase:
@@ -175,6 +196,20 @@ class Phase:
         filters = [f for f in (self.sex, self.age, self.weight) if f is not None]
         return ", ".join(filters) if filters else "overall"
 
+    @property
+    def query(self) -> Dict[str, str]:
+        """The query parameters selecting this phase's leaderboard."""
+        query = {"gender": GENDER_FILTER_VALUES.get(self.sex, "overall")}
+        if self.age is not None:
+            query["filter_type"] = "age_group"
+            query["filter_value"] = AGE_GROUP_FILTER_VALUES[self.age]
+        elif self.weight is not None:
+            query["filter_type"] = "weight_class"
+            query["filter_value"] = WEIGHT_CLASS_FILTER_VALUES[self.weight]
+        else:
+            query["filter_type"] = "all"
+        return query
+
 
 def build_phases(
     sex_filters: List[str], age_filters: List[str], weight_filters: List[str]
@@ -187,51 +222,79 @@ def build_phases(
     )
 
 
-def entry_key(entry: Dict[str, Optional[str]]) -> Tuple[Optional[str], ...]:
-    """Return a hashable key identifying a leaderboard entry."""
-    return tuple(entry[field] for field in SCRAPED_FIELDS)
+def camel_case(key: str) -> str:
+    """Convert a snake_case key into camelCase ("avg_speed" -> "avgSpeed")."""
+    head, *tail = key.split("_")
+    return head + "".join(part[:1].upper() + part[1:] for part in tail)
 
 
-def parse_number(text: str) -> Optional[str]:
-    """Return the first number in a text without thousands separators.
+def camelize(value: Any) -> Any:
+    """Convert all keys of (nested) dictionaries to camelCase.
 
-    The unit (km/h, mi/h, bpm, W, ...) is ignored, so this works for metric and
-    imperial units alike. Returns None if the text contains no number (e.g. "-").
-    """
-    match = NUMBER_PATTERN.search(text)
-    return match.group().replace(",", "") if match else None
+    The page embeds the leaderboard with camelCase keys; the endpoint may answer
+    with snake_case keys. Normalising them accepts both."""
+    if isinstance(value, dict):
+        return {camel_case(k): camelize(v) for k, v in value.items()}
+    if isinstance(value, list):
+        return [camelize(v) for v in value]
+    return value
 
 
-def parse_row(cells: List[str], is_climb: bool) -> Dict[str, Optional[str]]:
-    """Convert the cell texts of a leaderboard row into an entry.
+def format_number(value: Optional[float], decimals: int = 0) -> Optional[str]:
+    """Format a number for the CSV file, or None if there is no value."""
+    if value is None:
+        return None
+    return f"{value:.{decimals}f}"
 
-    :param cells: The texts of the row's cells
-    :param is_climb: Whether the leaderboard has a VAM column
-    :return: The leaderboard entry
 
-    :exception IndexError: If the row has fewer cells than expected"""
-    hr_column = cells[4]
-    power_column = cells[5]
+def format_duration(seconds: Optional[float]) -> Optional[str]:
+    """Format a duration like Strava does: "13:33" or "1:02:05"."""
+    if seconds is None:
+        return None
+    seconds = int(round(seconds))
+    hours, rest = divmod(seconds, 3600)
+    minutes, secs = divmod(rest, 60)
+    if hours:
+        return f"{hours}:{minutes:02d}:{secs:02d}"
+    return f"{minutes}:{secs:02d}"
 
-    if is_climb:
-        vam = parse_number(cells[6])
-        time_to_finish = cells[7]
-    else:
-        vam = None
-        time_to_finish = cells[6]
 
+def parse_effort(effort: Dict[str, Any]) -> Dict[str, Optional[str]]:
+    """Convert a leaderboard entry of Strava's endpoint into a row of the CSV file.
+
+    Speed is converted from m/s into km/h. Power is only exported if it was
+    measured with a power meter (as on Strava's page)."""
+    avg_speed = effort.get("avgSpeed")
+    start_date = effort.get("startDateLocal")
+    athlete_id = effort.get("athleteIdStr") or effort.get("athleteId")
+    activity_id = effort.get("activityIdStr") or effort.get("activityId")
+    rank = effort.get("rank")
+    name = effort.get("displayName")
     return {
-        "Name": cells[1],
-        "Date": cells[2],
-        "Speed": parse_number(cells[3]),
-        "Heart rate": parse_number(hr_column),
-        # Only power measured with a power meter is exported, not Strava's estimate
-        "Power": parse_number(power_column)
-        if power_column.endswith("Power Meter")
+        "Rank": str(rank) if rank is not None else None,
+        "Name": name.strip() if name else name,
+        "Date": start_date[:10] if start_date else None,
+        "Speed": format_number(avg_speed * 3.6, 1) if avg_speed is not None else None,
+        "Heart rate": format_number(effort.get("avgHr")),
+        "Power": format_number(effort.get("avgWatts"))
+        if effort.get("showWattsIcon")
         else None,
-        "VAM": vam,
-        "Time": time_to_finish,
+        "VAM": format_number(effort.get("vam")),
+        "Time": format_duration(effort.get("elapsedTime")),
+        "Athlete ID": str(athlete_id) if athlete_id is not None else None,
+        "Activity ID": str(activity_id) if activity_id is not None else None,
     }
+
+
+def entry_key(entry: Dict[str, Optional[str]]) -> Tuple[Optional[str], ...]:
+    """Return a hashable key identifying a leaderboard entry.
+
+    A leaderboard lists each athlete once, so the athlete ID identifies an entry.
+    Entries without an athlete ID (hidden athletes) fall back to name, activity
+    and time."""
+    if entry.get("Athlete ID"):
+        return ("athlete", entry["Athlete ID"])
+    return ("entry", entry.get("Name"), entry.get("Activity ID"), entry.get("Time"))
 
 
 class SegmentDownloader:
@@ -262,6 +325,7 @@ class SegmentDownloader:
         self.weight_filters: List[str] = weight_filters or CATEGORIES_WEIGHT
         self.completed_phase: int = 0
         self.completed_page: int = 0
+        self.last_response: Optional[Dict[str, Any]] = None
         self.driver: Optional[webdriver.Firefox] = None
         self.driver = self._create_driver(headless)
 
@@ -284,8 +348,9 @@ class SegmentDownloader:
         self.close()
 
     def save_debug_info(self, directory: str = "debug") -> List[str]:
-        """Save the current page for debugging: the rendered HTML, a screenshot and
-        a summary of the page structure without athlete names.
+        """Save information for debugging: the last response of the leaderboard
+        endpoint, the rendered HTML of the current page, a screenshot and a summary
+        of the page structure without athlete names.
 
         Never raises: whatever can be saved is saved.
 
@@ -326,6 +391,11 @@ class SegmentDownloader:
                 if not self.driver.save_screenshot(path):
                     raise OSError("screenshot failed")
 
+        if self.last_response is not None:
+            save(
+                "api_response.json",
+                write_text(json.dumps(self.last_response, indent=2)),
+            )
         save("summary.txt", write_summary)
         save("page.html", write_html)
         save("screenshot.png", write_screenshot)
@@ -371,6 +441,7 @@ class SegmentDownloader:
                     "more). Please run segment_downloader_authenticate again."
                 )
 
+            driver.set_script_timeout(TIMEOUT)
             return driver
         except WebDriverException as exc:
             if driver is not None:
@@ -385,144 +456,82 @@ class SegmentDownloader:
                 f"Can't load the cookies ({exc})."
             ) from exc
 
-    def _go_to_segment_page(self) -> None:
-        """Navigate to the segment page.
+    def _open_segment_page(self) -> Dict[str, Any]:
+        """Open the segment page and return the filters Strava offers for it.
 
-        :exception SegmentDownloaderException: If the segment page can't be retrieved"""
+        Opening the page also makes the browser's requests to the leaderboard
+        endpoint same-origin requests with the session cookies.
+
+        :return: The available filters with the keys "ageGroups" and
+        "weightClasses" (lists of filter values such as "25_34")
+
+        :exception SegmentDownloaderException: If the page can't be opened or isn't
+        a segment page"""
         try:
             self.driver.get(SEGMENT_URL.format(segment_id=self.segment_id))
-            self._wait_for_results()
+            page_props = self.driver.execute_script(PAGE_PROPS_SCRIPT)
         except WebDriverException as exc:
             raise SegmentDownloaderException(
-                f"Can't retrieve the segment page "
-                f"for segment {self.segment_id} ({exc.msg})."
+                f"Can't open the page of segment {self.segment_id} ({exc.msg})."
             ) from exc
 
-    def _go_to_leaderboard_page(self) -> None:
-        """Jump forward to the given leaderboard page.
+        try:
+            filters = camelize(json.loads(page_props))["leaderboardFilters"]
+        except (TypeError, ValueError, KeyError) as exc:
+            raise SegmentDownloaderException(
+                f"The page of segment {self.segment_id} has no leaderboard. Either "
+                "the segment ID is invalid or Strava changed its page "
+                f"({self.driver.current_url})."
+            ) from exc
+        return filters or {}
 
-        Note: Strava's website requires this rather strange methode to manipulate the next page
-        button's link target. If we just call the URL it refers it won't work."""
-        button = self.driver.find_element(By.LINK_TEXT, "→")
-        url = urlsplit(button.get_attribute("href"))
-        query = parse_qs(url.query, keep_blank_values=True)
-        query["page"] = [str(self.completed_page + 1)]
-        new_href = urlunsplit(url._replace(query=urlencode(query, doseq=True)))
+    def _fetch_leaderboard_page(self, phase: Phase, page: int) -> Dict[str, Any]:
+        """Fetch one page of a leaderboard from Strava's endpoint.
 
-        self.driver.execute_script(
-            f'document.getElementById("results").getElementsByClassName("next_page")'
-            f"[0].children[0].setAttribute('href', '{new_href}')"
+        :param phase: The filters to apply
+        :param page: The page number (starting at 1)
+        :return: The response with the keys "leaderboard" (list of entries) and
+        "totalCount" (number of entries of the whole leaderboard)
+
+        :exception SegmentDownloaderException: If the request fails"""
+        query = {**phase.query, "page": str(page)}
+        url = (
+            LEADERBOARD_API_PATH.format(segment_id=self.segment_id)
+            + "?"
+            + urlencode(query)
         )
-        self._click_and_wait_for_results(button)
-
-    def _wait_for_results(self) -> None:
-        """Wait until the leaderboard table is present.
-
-        Times out silently: if there is no table, reading it reports the error."""
+        logger.debug("Fetching %s", url)
         try:
-            WebDriverWait(self.driver, TIMEOUT).until(
-                EC.presence_of_element_located(
-                    (By.XPATH, '//*[@id="results"]/table/tbody/tr')
-                )
-            )
-        except TimeoutException:
-            logger.debug(
-                "No leaderboard table appeared within %s s on %s (title: %r).",
-                TIMEOUT,
-                self.driver.current_url,
-                self.driver.title,
-            )
-
-    def _click_and_wait_for_results(
-        self, element: WebElement, use_javascript: bool = False
-    ) -> None:
-        """Click an element that reloads the leaderboard and wait for the new table.
-
-        Strava replaces the table when changing pages or filters, so the old table
-        becoming stale signals that the new one has been loaded.
-
-        :param element: The element to click
-        :param use_javascript: Click via JavaScript, which also works for hidden
-        elements
-
-        :exception TimeoutException: If the leaderboard doesn't reload in time"""
-        old_rows = self.driver.find_elements(
-            By.XPATH, '//*[@id="results"]/table/tbody/tr'
-        )
-        if use_javascript:
-            self.driver.execute_script("arguments[0].click();", element)
-        else:
-            element.click()
-        if old_rows:
-            WebDriverWait(self.driver, TIMEOUT).until(EC.staleness_of(old_rows[0]))
-        self._wait_for_results()
-
-    def _click_when_clickable(self, by: str, value: str) -> None:
-        """Wait until an element is clickable and click it."""
-        WebDriverWait(self.driver, TIMEOUT).until(
-            EC.element_to_be_clickable((by, value))
-        ).click()
-
-    def _select_filter(self, menu_selector: str, option: str) -> None:
-        """Select a filter option and wait for the filtered leaderboard.
-
-        Opens the filter's drop-down menu and clicks the option. If the menu can't
-        be found (e.g. because Strava changed the page layout), the option's link is
-        looked up by its text and clicked via JavaScript instead.
-
-        :param menu_selector: CSS selector of the button opening the drop-down menu
-        :param option: The text of the option to select
-
-        :exception WebDriverException: If the option can't be selected"""
-        try:
-            self._click_when_clickable(By.CSS_SELECTOR, menu_selector)
-            element = WebDriverWait(self.driver, TIMEOUT).until(
-                EC.element_to_be_clickable((By.LINK_TEXT, option))
-            )
-            use_javascript = False
-        except (TimeoutException, NoSuchElementException):
-            # Unlike LINK_TEXT, this also finds links in closed (hidden) menus
-            candidates = self.driver.find_elements(
-                By.XPATH, f'//a[normalize-space(.)="{option}"]'
-            )
-            if not candidates:
-                raise
-            element = candidates[0]
-            use_javascript = True
-            logger.debug("Selecting filter %r via JavaScript.", option)
-
-        self._click_and_wait_for_results(element, use_javascript)
-
-    def _read_table(self) -> LeaderBoardType:
-        """Read the current page's result table.
-
-        :return: A list of dictionaries with the leaderboard's current page's data
-
-        :exception SegmentDownloaderException: If the table can't be read"""
-        try:
-            table = self.driver.execute_script(READ_TABLE_SCRIPT)
-            if table is None:
-                raise IndexError("no leaderboard table found")
-
-            rows: List[List[str]] = table["rows"]
-            head: List[str] = table["head"]
-
-            if rows[0][0] == "No results found":
-                return []
-
-            is_climb = len(head) > 6 and head[6] == "VAM"
-
-            return [parse_row(cells, is_climb) for cells in rows]
+            result = self.driver.execute_async_script(FETCH_SCRIPT, url)
         except WebDriverException as exc:
             raise SegmentDownloaderException(
-                f"Can't read the leaderboard table ({exc.msg})."
-            ) from exc
-        except IndexError as exc:
-            raise SegmentDownloaderException(
-                f"Can't read the leaderboard table ({exc}). Either Strava changed the document structure or, more likely, an invalid segment ID was provided."
+                f"Can't fetch the leaderboard ({exc.msg})."
             ) from exc
 
-    def _read_full_tables(self, phase: Phase) -> None:
+        status = result.get("status")
+        body = result.get("body", "")
+        self.last_response = {"url": url, "status": status, "body": body[:100000]}
+
+        if status == 429:
+            raise SegmentDownloaderException(
+                "Strava's rate limit was exceeded. The progress is saved; continue "
+                "later with --resume."
+            )
+        if status != 200:
+            raise SegmentDownloaderException(
+                f"Strava answered the leaderboard request with HTTP status {status}."
+            )
+        try:
+            data = camelize(json.loads(body))
+            if not isinstance(data.get("leaderboard"), list):
+                raise ValueError("no leaderboard in the response")
+        except (ValueError, AttributeError) as exc:
+            raise SegmentDownloaderException(
+                f"Unexpected answer to the leaderboard request ({exc})."
+            ) from exc
+        return data
+
+    def _read_full_leaderboard(self, phase: Phase) -> None:
         """Read all pages of the leaderboard for the given phase.
 
         Starts after the pages already read (when resuming) and saves the state after
@@ -530,60 +539,46 @@ class SegmentDownloader:
 
         :param phase: The phase to read
 
-        :exception SegmentDownloaderException: If the table can't be read or
+        :exception SegmentDownloaderException: If the leaderboard can't be read or
         the state can't be saved"""
-        try:
-            self._apply_filters(phase)
-        except WebDriverException as exc:
-            # Kept as a warning instead of an error: not every segment offers every
-            # category.
-            logger.warning(
-                "Can't apply the filter (%s), skipping this category. Its athletes "
-                "will have no %s in the CSV file. (%s)",
-                phase.label,
-                "age group" if phase.age else "weight group",
-                exc.msg,
-            )
-            return
-
-        try:
-            if self.completed_page > 0:
-                self._go_to_leaderboard_page()
-        except WebDriverException as exc:
-            raise SegmentDownloaderException(
-                f"Can't jump to page {self.completed_page + 1} ({exc.msg})."
-            ) from exc
-
         while True:
-            try:
-                current_page = self._read_table()
+            if self.completed_page > 0 or self.completed_phase > 0:
+                time.sleep(REQUEST_DELAY)
 
-                self.leaderboard_data[phase.key].extend(current_page)
-                self.completed_page += 1
-                self.save_state()
+            data = self._fetch_leaderboard_page(phase, self.completed_page + 1)
+            efforts = data["leaderboard"]
+            total = data.get("totalCount") or 0
+
+            entries = self.leaderboard_data[phase.key]
+            entries.extend(parse_effort(effort) for effort in efforts)
+            self.completed_page += 1
+            self.save_state()
+
+            if efforts:
+                pages = math.ceil(total / len(efforts)) if total else "?"
                 logger.info(
-                    "  page %d: %d entries",
+                    "  page %d/%s: %d of %d entries",
                     self.completed_page,
-                    len(self.leaderboard_data[phase.key]),
+                    pages,
+                    len(entries),
+                    total,
                 )
-
-                next_button = self.driver.find_element(By.LINK_TEXT, "→")
-                self._click_and_wait_for_results(next_button)
-            except NoSuchElementException:
+            if not efforts or len(entries) >= total:
                 break
-            except WebDriverException as exc:
-                raise SegmentDownloaderException(
-                    f"Can't navigate to the next page ({exc.msg})."
-                ) from exc
 
-    def _apply_filters(self, phase: Phase) -> None:
-        """Apply the phase's filters to the leaderboard view."""
+    @staticmethod
+    def _is_available(phase: Phase, filters: Dict[str, Any]) -> bool:
+        """Check whether Strava offers the phase's filter for this segment."""
         if phase.age is not None:
-            self._select_filter(".list-unstyled:nth-child(5) .expand", phase.age)
-        if phase.weight is not None:
-            self._select_filter(".list-unstyled:nth-child(6) .expand", phase.weight)
-        if phase.sex is not None:
-            self._select_filter(".text-nowrap:nth-child(4) .btn", phase.sex)
+            available = filters.get("ageGroups")
+            value = AGE_GROUP_FILTER_VALUES[phase.age]
+        elif phase.weight is not None:
+            available = filters.get("weightClasses")
+            value = WEIGHT_CLASS_FILTER_VALUES[phase.weight]
+        else:
+            return True
+        # If the page doesn't list the filters, try anyway
+        return available is None or value in available
 
     def scrape_leaderboard(self) -> None:
         """Scrape the leaderboard, add the categories and write the data to a CSV file.
@@ -593,61 +588,66 @@ class SegmentDownloader:
 
         :exception SegmentDownloaderException: If the leaderboard can't be scraped or
         the data can't be written to a CSV file."""
-        try:
-            phases = build_phases(
-                self.sex_filters, self.age_filters, self.weight_filters
+        filters = self._open_segment_page()
+        if filters.get("weightClassUnit") not in (None, "kg"):
+            logger.warning(
+                "Your Strava account uses %s for weight classes; only the kg "
+                "classes are supported, so weight groups will be missing.",
+                filters.get("weightClassUnit"),
             )
 
-            for number, phase in enumerate(phases, start=1):
-                if number <= self.completed_phase:
-                    continue
+        phases = build_phases(self.sex_filters, self.age_filters, self.weight_filters)
+
+        for number, phase in enumerate(phases, start=1):
+            if number <= self.completed_phase:
+                continue
+            if self._is_available(phase, filters):
                 logger.info("Phase %d/%d: %s", number, len(phases), phase.label)
-                self._go_to_segment_page()
-                self._read_full_tables(phase)
-
-                self.completed_phase += 1
-                self.completed_page = 0
-                self.save_state()
-
-            self._add_attributes()
-
-            filter_sex_present = not self.sex_filters == CATEGORIES_SEX
-            filter_age_present = not self.age_filters == CATEGORIES_AGE
-            filter_weight_present = not self.weight_filters == CATEGORIES_WEIGHT
-            filter_present = (
-                filter_sex_present or filter_age_present or filter_weight_present
-            )
-
-            if filter_present:
-
-                def match_cli_filters(entry) -> bool:
-                    return (
-                        (not filter_sex_present or entry["Sex"] in self.sex_filters)
-                        and (
-                            not filter_age_present
-                            or entry["Age group"] in self.age_filters
-                        )
-                        and (
-                            not filter_weight_present
-                            or entry["Weight group"] in self.weight_filters
-                        )
-                    )
-
-                self.leaderboard_data[(None, None, None)] = list(
-                    filter(match_cli_filters, self.leaderboard_data[(None, None, None)])
+                self._read_full_leaderboard(phase)
+            else:
+                logger.info(
+                    "Phase %d/%d: %s (skipped: Strava doesn't offer this category "
+                    "for this segment)",
+                    number,
+                    len(phases),
+                    phase.label,
                 )
 
-            self._write_to_csv()
-            self.remove_state()
-            logger.info(
-                "Wrote %d entries to leaderboard_%s.csv.",
-                len(self.leaderboard_data[(None, None, None)]),
-                self.segment_id,
+            self.completed_phase += 1
+            self.completed_page = 0
+            self.save_state()
+
+        self._add_attributes()
+
+        filter_sex_present = not self.sex_filters == CATEGORIES_SEX
+        filter_age_present = not self.age_filters == CATEGORIES_AGE
+        filter_weight_present = not self.weight_filters == CATEGORIES_WEIGHT
+
+        if filter_sex_present or filter_age_present or filter_weight_present:
+
+            def match_cli_filters(entry) -> bool:
+                return (
+                    (not filter_sex_present or entry["Sex"] in self.sex_filters)
+                    and (
+                        not filter_age_present or entry["Age group"] in self.age_filters
+                    )
+                    and (
+                        not filter_weight_present
+                        or entry["Weight group"] in self.weight_filters
+                    )
+                )
+
+            self.leaderboard_data[(None, None, None)] = list(
+                filter(match_cli_filters, self.leaderboard_data[(None, None, None)])
             )
-        except WebDriverException as exc:
-            raise SegmentDownloaderException(
-                f"Can't scrape the leaderboard ({exc.msg})."
-            ) from exc
+
+        self._write_to_csv()
+        self.remove_state()
+        logger.info(
+            "Wrote %d entries to leaderboard_%s.csv.",
+            len(self.leaderboard_data[(None, None, None)]),
+            self.segment_id,
+        )
 
     def _add_attributes(self) -> None:
         """Add the attributes to the leaderboard data.
@@ -686,27 +686,14 @@ class SegmentDownloader:
         """Write the data to a CSV file.
 
         :exception SegmentDownloaderException: If the data can't be written to a CSV file."""
-        field_names: List[str] = [
-            "Position",
-            "Name",
-            "Date",
-            "Speed",
-            "Heart rate",
-            "Power",
-            "VAM",
-            "Time",
-            "Sex",
-            "Age group",
-            "Weight group",
-        ]
         filename: str = f"leaderboard_{self.segment_id}.csv"
 
         try:
             with open(filename, "w", encoding="utf-8", newline="") as csvfile:
-                writer = csv.DictWriter(csvfile, fieldnames=field_names)
+                writer = csv.DictWriter(csvfile, fieldnames=FIELD_NAMES)
                 writer.writeheader()
                 writer.writerows(self.leaderboard_data[(None, None, None)])
-        except (IOError, csv.Error) as exc:
+        except (OSError, csv.Error) as exc:
             raise SegmentDownloaderException(
                 f"Can't write the leaderboard data to a CSV file ({exc})"
             ) from exc
@@ -760,7 +747,9 @@ class SegmentDownloader:
 
         if not isinstance(state, dict) or state.get("version") != STATE_VERSION:
             raise SegmentDownloaderException(
-                f"Unsupported state file format in {FILENAME_STATE}."
+                f"The state file {FILENAME_STATE} is from another version of this "
+                "program and can't be resumed. Please start the download again "
+                "without --resume."
             )
         missing = [key for key in STATE_KEYS if key not in state]
         if missing:

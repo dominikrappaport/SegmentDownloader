@@ -3,7 +3,7 @@
 Written by Dominik Rappaport, dominik@rappaport.at, 2024
 """
 
-from typing import List
+from typing import Dict, List
 
 FILENAME_STATE = "state.json"
 # State file written by versions up to 0.1.3, which can't be resumed any more
@@ -32,3 +32,32 @@ CATEGORIES_WEIGHT: List[str] = [
     "105 kg to 114 kg",
     "115 kg and over",
 ]
+
+# Values of the "gender" parameter of Strava's leaderboard endpoint
+GENDER_FILTER_VALUES: Dict[str, str] = {"Men": "male", "Women": "female"}
+
+# Values of the "filter_value" parameter of Strava's leaderboard endpoint for
+# filter_type=age_group (Strava labels the oldest group "75 and over")
+AGE_GROUP_FILTER_VALUES: Dict[str, str] = {
+    "19 and under": "0_19",
+    "20 to 24": "20_24",
+    "25 to 34": "25_34",
+    "35 to 44": "35_44",
+    "45 to 54": "45_54",
+    "55 to 64": "55_64",
+    "65 to 69": "65_69",
+    "70 to 74": "70_74",
+    "75+": "75_plus",
+}
+
+# Values of the "filter_value" parameter for filter_type=weight_class (kg classes)
+WEIGHT_CLASS_FILTER_VALUES: Dict[str, str] = {
+    "54 kg and under": "0_54",
+    "55 to 64 kg": "55_64",
+    "65 to 74 kg": "65_74",
+    "75 to 84 kg": "75_84",
+    "85 to 94 kg": "85_94",
+    "95 kg to 104 kg": "95_104",
+    "105 kg to 114 kg": "105_114",
+    "115 kg and over": "115_plus",
+}

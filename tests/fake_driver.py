@@ -1,204 +1,168 @@
-"""A simulated WebDriver modelling Strava's segment leaderboard.
+"""A simulated WebDriver modelling Strava's segment page and leaderboard endpoint.
 
-The leaderboard is shown in pages of PER_PAGE entries and can be filtered by sex,
-age group and weight group. Changing the page or a filter replaces the table, so
-references to old table rows become stale, as in the browser.
+The segment page embeds the available filters (like Strava's __NEXT_DATA__), and
+/frontend/segments/{id}/leaderboard returns pages of PER_PAGE entries filtered by
+gender, age group or weight class, in the format Strava uses.
 """
 
-from typing import Dict, List, Optional
+import json
+import math
+from typing import Any, Dict, List, Optional
 from urllib.parse import parse_qs, urlsplit
-
-from selenium.common.exceptions import (
-    NoSuchElementException,
-    StaleElementReferenceException,
-)
-from selenium.webdriver.common.by import By
 
 from segment_downloader import downloader
 from segment_downloader.constants import (
+    AGE_GROUP_FILTER_VALUES,
     CATEGORIES_AGE,
     CATEGORIES_SEX,
     CATEGORIES_WEIGHT,
+    GENDER_FILTER_VALUES,
+    WEIGHT_CLASS_FILTER_VALUES,
 )
 
 PER_PAGE = 25
-ROWS_XPATH = '//*[@id="results"]/table/tbody/tr'
 SEGMENT_ID = "42"
 
 
-def make_athletes(count: int) -> List[Dict[str, Optional[str]]]:
-    """Create athletes; some have no age group or no weight group."""
-    return [
-        {
-            "name": f"Athlete {i}",
-            "sex": CATEGORIES_SEX[i % 2],
-            "age": CATEGORIES_AGE[(i // 2) % len(CATEGORIES_AGE)] if i % 11 else None,
-            "weight": CATEGORIES_WEIGHT[(i // 3) % len(CATEGORIES_WEIGHT)]
-            if i % 13
-            else None,
+def make_athletes(count: int) -> List[Dict[str, Any]]:
+    """Create athletes; some have no age group or no weight group, one is hidden
+    (no athlete ID) and two share a name."""
+    athletes = []
+    for i in range(count):
+        athletes.append(
+            {
+                "id": None if i == 17 else 1000 + i,
+                "activity": 19038022314 + i,
+                "name": "Same Name" if i in (3, 4) else f"Athlete {i}",
+                "sex": CATEGORIES_SEX[i % 2],
+                "age": CATEGORIES_AGE[(i // 2) % len(CATEGORIES_AGE)]
+                if i % 11
+                else None,
+                "weight": CATEGORIES_WEIGHT[(i // 3) % len(CATEGORIES_WEIGHT)]
+                if i % 13
+                else None,
+                "elapsed": 800 + 7 * i,
+                "hr": None if i % 4 == 0 else 140.4 + i,
+                "watts": None if i % 5 == 0 else 200.6 + i,
+                "power_meter": i % 3 != 0,
+            }
+        )
+    return athletes
+
+
+def effort_json(athlete: Dict[str, Any], rank: int, snake_case: bool) -> Dict:
+    effort = {
+        "rank": rank,
+        "avatar": None,
+        "badge": None,
+        "displayName": athlete["name"],
+        "athleteId": athlete["id"],
+        "athleteIdStr": str(athlete["id"]) if athlete["id"] else None,
+        "startDateLocal": "2026-06-23T16:58:02Z",
+        "effortId": 3504544850095228000 + athlete["activity"],
+        "activityId": athlete["activity"],
+        "activityIdStr": str(athlete["activity"]),
+        "isPrivateEffort": False,
+        "avgSpeed": 5893.0 / athlete["elapsed"],
+        "avgHr": athlete["hr"],
+        "avgWatts": athlete["watts"],
+        "showWattsIcon": athlete["power_meter"] and athlete["watts"] is not None,
+        "vam": 259.0 / athlete["elapsed"] * 3600,
+        "elapsedTime": athlete["elapsed"],
+    }
+    if snake_case:
+        effort = {
+            "".join("_" + c.lower() if c.isupper() else c for c in k): v
+            for k, v in effort.items()
         }
-        for i in range(count)
-    ]
-
-
-class FakeElement:
-    def __init__(self, driver: "FakeDriver", kind: str, text: str = ""):
-        self.driver = driver
-        self.kind = kind
-        self.text = text
-        self.generation = driver.generation
-
-    def is_enabled(self) -> bool:
-        if self.kind == "row" and self.generation != self.driver.generation:
-            raise StaleElementReferenceException("stale element")
-        return True
-
-    def is_displayed(self) -> bool:
-        return self.is_enabled()
-
-    def get_attribute(self, name: str) -> str:
-        assert name == "href"
-        return self.driver.next_href
-
-    def click(self) -> None:
-        self.driver.click(self)
+    return effort
 
 
 class FakeDriver:
-    """Simulated Firefox driver. Set interrupt_at to raise KeyboardInterrupt at the
-    n-th table read, menus_missing to make the filter drop-down menus unfindable and
-    missing_options to make filter options unavailable."""
+    """Simulated Firefox driver.
 
-    def __init__(self, athletes: List[Dict[str, Optional[str]]]):
+    interrupt_at: raise KeyboardInterrupt at the n-th leaderboard request
+    fail_at: answer the n-th leaderboard request with fail_status
+    snake_case: answer with snake_case keys instead of camelCase
+    available_age_groups: the age group filter values the segment page offers
+    no_leaderboard: the segment page has no leaderboard (invalid segment ID)
+    """
+
+    def __init__(self, athletes: List[Dict[str, Any]]):
         self.athletes = athletes
-        self.generation = 0
-        self.state: Dict[str, object] = {}
-        self.next_href_override: Optional[str] = None
-        self.table_reads = 0
-        self.interrupt_at: Optional[int] = None
-        self.menus_missing = False
-        self.missing_options: List[str] = []
-        self.javascript_clicks: List[str] = []
-        self.no_table = False
         self.current_url = "about:blank"
         self.title = ""
-
-    # --- navigation ---------------------------------------------------------
+        self.requests: List[str] = []
+        self.interrupt_at: Optional[int] = None
+        self.fail_at: Optional[int] = None
+        self.fail_status = 429
+        self.snake_case = False
+        self.available_age_groups = [v for v in AGE_GROUP_FILTER_VALUES.values()]
+        self.no_leaderboard = False
 
     def get(self, url: str) -> None:
         assert url == downloader.SEGMENT_URL.format(segment_id=SEGMENT_ID), url
-        self.state = {"sex": None, "age": None, "weight": None, "page": 1}
         self.current_url = url
         self.title = "Segment | Strava"
-        self.reload()
 
-    def reload(self, **change) -> None:
-        self.state.update(change)
-        self.next_href_override = None
-        self.generation += 1
+    def set_script_timeout(self, seconds: float) -> None:
+        pass
 
-    def click(self, element: FakeElement) -> None:
-        if element.kind == "next":
-            page = int(parse_qs(urlsplit(self.next_href).query)["page"][0])
-            self.reload(page=page)
-        elif element.kind == "filter":
-            for field, values in (
-                ("sex", CATEGORIES_SEX),
-                ("age", CATEGORIES_AGE),
-                ("weight", CATEGORIES_WEIGHT),
-            ):
-                if element.text in values:
-                    self.reload(**{field: element.text}, page=1)
-
-    # --- leaderboard --------------------------------------------------------
-
-    def visible_athletes(self) -> List[Dict[str, Optional[str]]]:
+    def leaderboard(self, query: Dict[str, str]) -> List[Dict[str, Any]]:
+        gender = {v: k for k, v in GENDER_FILTER_VALUES.items()}.get(query["gender"])
+        filter_type = query.get("filter_type", "all")
+        value = query.get("filter_value")
+        ages = {v: k for k, v in AGE_GROUP_FILTER_VALUES.items()}
+        weights = {v: k for k, v in WEIGHT_CLASS_FILTER_VALUES.items()}
         return [
             a
-            for a in self.athletes
-            if all(
-                self.state[k] is None or a[k] == self.state[k]
-                for k in ("sex", "age", "weight")
-            )
+            for a in sorted(self.athletes, key=lambda a: a["elapsed"])
+            if (gender is None or a["sex"] == gender)
+            and (filter_type != "age_group" or a["age"] == ages[value])
+            and (filter_type != "weight_class" or a["weight"] == weights[value])
         ]
 
-    def page_count(self) -> int:
-        return max(1, -(-len(self.visible_athletes()) // PER_PAGE))
+    def execute_async_script(self, script: str, url: str) -> Dict[str, Any]:
+        assert script == downloader.FETCH_SCRIPT
+        self.requests.append(url)
+        number = len(self.requests)
+        if self.interrupt_at == number:
+            raise KeyboardInterrupt
+        if self.fail_at == number:
+            return {"status": self.fail_status, "body": "Too Many Requests"}
 
-    @property
-    def next_href(self) -> str:
-        # "page" is deliberately the last parameter
-        return (
-            self.next_href_override
-            or f"https://www.strava.com/segments/{SEGMENT_ID}/leaderboard"
-            f"?filter=overall&page={self.state['page'] + 1}"
-        )
-
-    # --- element lookup -----------------------------------------------------
-
-    def find_element(self, by: str, value: str) -> FakeElement:
-        elements = self.find_elements(by, value)
-        if not elements:
-            raise NoSuchElementException(f"{by}={value}")
-        return elements[0]
-
-    def find_elements(self, by: str, value: str) -> List[FakeElement]:
-        if by == By.XPATH and value == ROWS_XPATH:
-            return [] if self.no_table else [FakeElement(self, "row")]
-        if by == By.LINK_TEXT and value == "→":
-            if self.state["page"] < self.page_count():
-                return [FakeElement(self, "next")]
-            return []
-        if by == By.CSS_SELECTOR:
-            return [] if self.menus_missing else [FakeElement(self, "menu")]
-        if by == By.LINK_TEXT:
-            if self.menus_missing or value in self.missing_options:
-                return []
-            return [FakeElement(self, "filter", value)]
-        if by == By.XPATH and value.startswith("//a[normalize-space(.)="):
-            option = value.split('="', 1)[1].rsplit('"', 1)[0]
-            if option in self.missing_options:
-                return []
-            return [FakeElement(self, "filter", option)]
-        raise AssertionError(f"unexpected lookup {by}={value}")
-
-    # --- scripts ------------------------------------------------------------
+        parts = urlsplit(url)
+        assert parts.path == f"/frontend/segments/{SEGMENT_ID}/leaderboard", url
+        query = {k: v[0] for k, v in parse_qs(parts.query).items()}
+        athletes = self.leaderboard(query)
+        page = int(query["page"])
+        start = (page - 1) * PER_PAGE
+        efforts = [
+            effort_json(a, start + i + 1, self.snake_case)
+            for i, a in enumerate(athletes[start : start + PER_PAGE])
+        ]
+        key = "total_count" if self.snake_case else "totalCount"
+        body = {"leaderboard": efforts, key: len(athletes)}
+        return {"status": 200, "body": json.dumps(body)}
 
     def execute_script(self, script: str, *args):
-        if script == downloader.READ_TABLE_SCRIPT and self.no_table:
-            return None
+        if script == downloader.PAGE_PROPS_SCRIPT:
+            if self.no_leaderboard:
+                return None
+            return json.dumps(
+                {
+                    "leaderboardFilters": {
+                        "ageGroups": self.available_age_groups,
+                        "weightClasses": list(WEIGHT_CLASS_FILTER_VALUES.values()),
+                        "weightClassUnit": "kg",
+                    }
+                }
+            )
         if script == downloader.DEBUG_SUMMARY_SCRIPT:
             return f"URL: {self.current_url}\nTitle: {self.title}"
         if script == "return document.documentElement.outerHTML;":
             return "<html><body>fake page</body></html>"
-        if script == downloader.READ_TABLE_SCRIPT:
-            self.table_reads += 1
-            if self.interrupt_at == self.table_reads:
-                raise KeyboardInterrupt
-            page = int(self.state["page"])
-            athletes = self.visible_athletes()[(page - 1) * PER_PAGE : page * PER_PAGE]
-            rows = [
-                [
-                    str(rank),
-                    a["name"],
-                    "Nov 1, 2026",
-                    "30.5 km/h",
-                    "150 bpm",
-                    "1,050 W Power Meter",
-                    "5:00",
-                ]
-                for rank, a in enumerate(athletes, start=1)
-            ] or [["No results found"]]
-            head = ["Rank", "Name", "Date", "Speed", "HR", "Power", "Time"]
-            return {"head": head, "rows": rows}
-        if "setAttribute('href'" in script:
-            self.next_href_override = script.split("setAttribute('href', '")[1][:-2]
-            return None
-        if script == "arguments[0].click();":
-            self.javascript_clicks.append(args[0].text)
-            self.click(args[0])
-            return None
-        raise AssertionError(f"unexpected script {script}")
+        raise AssertionError(f"unexpected script {script[:80]}")
 
     def save_screenshot(self, path: str) -> bool:
         with open(path, "wb") as file:
@@ -207,3 +171,10 @@ class FakeDriver:
 
     def quit(self) -> None:
         pass
+
+    @property
+    def leaderboard_request_count(self) -> int:
+        return len(self.requests)
+
+    def pages(self, count: int) -> int:
+        return max(1, math.ceil(count / PER_PAGE))

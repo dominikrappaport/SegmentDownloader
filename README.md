@@ -125,8 +125,9 @@ the name `leaderboard_12345678.csv`. While downloading, it prints its progress (
 `--quiet` to only see warnings and errors. With `--headless`, Firefox runs without a visible window,
 e.g. on a server.
 
-If the download fails, run it again with `--debug`. It prints more details and saves the page as the
-browser saw it to the directory `debug`: `summary.txt` (the page structure without athlete names),
+If the download fails, run it again with `--debug`. It prints more details and saves the last answer of
+Strava's leaderboard endpoint (`api_response.json`) and the page as the browser saw it to the directory
+`debug`: `summary.txt` (the page structure without athlete names),
 `page.html` and `screenshot.png`. The last two contain athlete names and your account details, so review
 them before sharing.
 
@@ -215,12 +216,16 @@ page being downloaded. Of course above mentioned approach could also be implemen
 
 # Notes and Warnings
 
-- The script uses the Firefox browser. It requests the Strava pages in English (`?hl=en-US`)
-  regardless of your account's language, because buttons and categories are identified by their labels.
-- Speed, heart rate, power and VAM are exported as plain numbers without units. The units are those of
-  your Strava account (e.g. km/h or mi/h). Power is only exported when it was measured with a power meter.
-- Filters that Strava doesn't offer for a segment are skipped with a warning; the athletes of that
-  category then have no age or weight group in the CSV file.
+- The script uses the Firefox browser with your Strava login. It opens the segment page and then
+  requests the leaderboard data from the same endpoint Strava's page uses
+  (`/frontend/segments/<id>/leaderboard`), page by page and once per category, with a short pause between
+  requests to stay below Strava's rate limit. If Strava's rate limit is hit anyway, the script stops; continue
+  later with `--resume`.
+- Columns of the CSV file: Position, Rank (Strava's rank, ties share a rank), Name, Date (YYYY-MM-DD),
+  Speed (km/h), Heart rate (bpm), Power (W, only when measured with a power meter), VAM (m/h),
+  Time, Sex, Age group, Weight group, Athlete ID, Activity ID. Values are independent of your account's units.
+- Categories that Strava doesn't offer for a segment (e.g. "19 and under") are skipped; the athletes of that
+  category then have no age or weight group in the CSV file. Only kg weight classes are supported.
 - The script tries to compile a single leaderboard list with all data in one table. In Strava for
   example age groups, sex and weight groups are not included in the full table. You can only
   see if a user is male or female if the leaderboard entry is displayed when the respective filter

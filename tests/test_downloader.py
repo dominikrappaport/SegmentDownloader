@@ -2,7 +2,6 @@
 
 import csv
 import json
-import logging
 import os
 import pickle
 
@@ -28,24 +27,64 @@ def read_csv():
         return list(csv.DictReader(file))
 
 
-def test_full_download(fake_driver):
+def expected_categories(athlete):
+    has_category = athlete["age"] or athlete["weight"]
+    return (
+        athlete["sex"] if has_category else "",
+        athlete["age"] or "",
+        athlete["weight"] or "",
+    )
+
+
+@pytest.mark.parametrize("snake_case", [False, True], ids=["camelCase", "snake_case"])
+def test_full_download(fake_driver, snake_case):
+    fake_driver.snake_case = snake_case
     assert run_cli() == 0
 
     rows = read_csv()
-    assert len(rows) == len(fake_driver.athletes)
-    for i, (row, athlete) in enumerate(zip(rows, fake_driver.athletes, strict=True)):
-        assert row["Position"] == str(i + 1)
+    athletes = sorted(fake_driver.athletes, key=lambda a: a["elapsed"])
+    assert len(rows) == len(athletes)
+    assert list(rows[0]) == downloader.FIELD_NAMES
+    for i, (row, athlete) in enumerate(zip(rows, athletes, strict=True)):
+        assert row["Position"] == row["Rank"] == str(i + 1)
         assert row["Name"] == athlete["name"]
-        assert row["Age group"] == (athlete["age"] or "")
-        assert row["Weight group"] == (athlete["weight"] or "")
-        has_category = athlete["age"] or athlete["weight"]
-        assert row["Sex"] == (athlete["sex"] if has_category else "")
-        assert (row["Speed"], row["Heart rate"], row["Power"]) == (
-            "30.5",
-            "150",
-            "1050",
-        )
+        assert row["Athlete ID"] == (str(athlete["id"]) if athlete["id"] else "")
+        assert (row["Sex"], row["Age group"], row["Weight group"]) == (
+            expected_categories(athlete)
+        ), row
+        assert row["Date"] == "2026-06-23"
     assert not os.path.exists(downloader.FILENAME_STATE)
+
+
+def test_values(fake_driver):
+    assert run_cli() == 0
+    first, second, third, *_ = read_csv()
+    # Athlete 0: 800 s for 5893 m, no heart rate, estimated power (no power meter)
+    assert first == {
+        **first,
+        "Name": "Athlete 0",
+        "Time": "13:20",
+        "Speed": "26.5",
+        "Heart rate": "",
+        "Power": "",
+        "VAM": "1166",
+    }
+    # Athlete 1: power measured with a power meter, heart rate rounded
+    assert (second["Heart rate"], second["Power"]) == ("141", "202")
+    # Athlete 2: no power meter
+    assert third["Power"] == "203"
+    assert first["Activity ID"] == "19038022314"
+
+
+def test_requests(fake_driver):
+    assert run_cli("--filter-sex", "Women", "--filter-age", "75+") == 0
+    queries = [r.split("?", 1)[1] for r in fake_driver.requests]
+    assert queries[0] == "gender=overall&filter_type=all&page=1"
+    assert "gender=female&filter_type=age_group&filter_value=75_plus&page=1" in queries
+    assert (
+        "gender=female&filter_type=weight_class&filter_value=115_plus&page=1" in queries
+    )
+    assert not any("gender=male" in q for q in queries)
 
 
 @pytest.mark.parametrize(
@@ -57,21 +96,70 @@ def test_full_download(fake_driver):
     ],
     ids=["no-filters", "sex-and-age", "weight"],
 )
-def test_resume_after_interrupt_at_every_page(fake_driver, filters):
+def test_resume_after_interrupt_at_every_request(fake_driver, filters):
     assert run_cli(*filters) == 0
     reference = read_csv()
-    reads = fake_driver.table_reads
+    requests = fake_driver.leaderboard_request_count
 
-    for interrupt_at in range(2, reads + 1):
+    for interrupt_at in range(2, requests + 1):
         os.remove(f"leaderboard_{SEGMENT_ID}.csv")
-        fake_driver.table_reads = 0
+        fake_driver.requests = []
         fake_driver.interrupt_at = interrupt_at
         assert run_cli(*filters) == 0
         assert os.path.exists(downloader.FILENAME_STATE)
 
         fake_driver.interrupt_at = None
         assert run_cli("--resume") == 0
-        assert read_csv() == reference, f"interrupted at table read {interrupt_at}"
+        assert read_csv() == reference, f"interrupted at request {interrupt_at}"
+
+
+def test_rate_limit_then_resume(fake_driver, capsys):
+    assert run_cli() == 0
+    reference = read_csv()
+
+    fake_driver.requests = []
+    fake_driver.fail_at = 7
+    assert run_cli() == 1
+    assert "rate limit" in capsys.readouterr().err
+    assert os.path.exists(downloader.FILENAME_STATE)
+
+    fake_driver.fail_at = None
+    assert run_cli("--resume") == 0
+    assert read_csv() == reference
+
+
+def test_http_error_with_debug_dump(fake_driver, capsys):
+    fake_driver.fail_at = 1
+    fake_driver.fail_status = 403
+    assert run_cli("--debug") == 1
+    assert "HTTP status 403" in capsys.readouterr().err
+    with open(os.path.join("debug", "api_response.json"), encoding="utf-8") as file:
+        response = json.load(file)
+    assert response["status"] == 403
+    assert response["url"].startswith(f"/frontend/segments/{SEGMENT_ID}/leaderboard")
+    for name in ("summary.txt", "page.html", "screenshot.png"):
+        assert os.path.exists(os.path.join("debug", name))
+
+
+def test_no_debug_dump_without_option(fake_driver):
+    fake_driver.fail_at = 1
+    assert run_cli() == 1
+    assert not os.path.exists("debug")
+
+
+def test_invalid_segment(fake_driver, capsys):
+    fake_driver.no_leaderboard = True
+    assert run_cli() == 1
+    assert "has no leaderboard" in capsys.readouterr().err
+
+
+def test_category_not_offered_is_skipped(fake_driver, caplog):
+    fake_driver.available_age_groups = ["20_24", "25_34"]
+    with caplog.at_level("INFO"):
+        assert run_cli("--filter-age", "19 and under,20 to 24") == 0
+    assert "Men, 19 and under (skipped" in caplog.text
+    assert not any("0_19" in r for r in fake_driver.requests)
+    assert all(r["Age group"] == "20 to 24" for r in read_csv())
 
 
 def test_resume_rejects_other_segment_or_filters(fake_driver, capsys):
@@ -87,7 +175,7 @@ def test_resume_rejects_other_segment_or_filters(fake_driver, capsys):
     assert run_cli("--resume", "--filter-sex", "Men,Women") == 0
 
 
-def test_resume_with_legacy_or_broken_state(fake_driver, capsys):
+def test_resume_with_old_or_broken_state(fake_driver, capsys):
     with open(downloader.FILENAME_STATE_LEGACY, "wb") as file:
         file.write(b"old pickle")
     assert run_cli("--resume") == 1
@@ -100,46 +188,12 @@ def test_resume_with_legacy_or_broken_state(fake_driver, capsys):
     with open(downloader.FILENAME_STATE, "w", encoding="utf-8") as file:
         json.dump({"version": 1, "segment_id": SEGMENT_ID}, file)
     assert run_cli("--resume") == 1
-    assert "Invalid state file" in capsys.readouterr().err
+    assert "another version" in capsys.readouterr().err
 
-
-def test_filter_fallback_when_menus_are_missing(fake_driver):
-    """If the drop-down menus can't be found, the options are clicked directly."""
-    fake_driver.menus_missing = True
-    assert run_cli("--filter-sex", "Men", "--filter-age", "35 to 44") == 0
-    assert "35 to 44" in fake_driver.javascript_clicks
-    rows = read_csv()
-    assert rows and all(
-        r["Sex"] == "Men" and r["Age group"] == "35 to 44" for r in rows
-    )
-
-
-def test_unavailable_filter_is_skipped_with_warning(fake_driver, caplog):
-    fake_driver.missing_options = ["75+"]
-    with caplog.at_level(logging.WARNING):
-        assert run_cli("--filter-age", "75+,20 to 24") == 0
-    assert "Can't apply the filter (Men, 75+)" in caplog.text
-    assert "Can't apply the filter (Women, 75+)" in caplog.text
-
-
-def test_debug_dump_when_table_is_missing(fake_driver, capsys, caplog):
-    fake_driver.no_table = True
-    assert run_cli("--debug") == 1
-
-    err = capsys.readouterr().err
-    assert "Can't read the leaderboard table" in err
-    assert "No leaderboard table appeared" in caplog.text
-    assert "Saved debug information" in err
-    with open(os.path.join("debug", "summary.txt"), encoding="utf-8") as file:
-        assert file.read().startswith("URL: https://www.strava.com/segments/42")
-    assert os.path.exists(os.path.join("debug", "page.html"))
-    assert os.path.exists(os.path.join("debug", "screenshot.png"))
-
-
-def test_no_debug_dump_without_option(fake_driver):
-    fake_driver.no_table = True
-    assert run_cli() == 1
-    assert not os.path.exists("debug")
+    with open(downloader.FILENAME_STATE, "w", encoding="utf-8") as file:
+        json.dump({"version": downloader.STATE_VERSION, "segment_id": "42"}, file)
+    assert run_cli("--resume") == 1
+    assert "missing" in capsys.readouterr().err
 
 
 def test_invalid_arguments(capsys):
@@ -172,6 +226,9 @@ class FakeFirefox:
 
     def add_cookie(self, cookie):
         self.cookies.append(cookie)
+
+    def set_script_timeout(self, seconds):
+        pass
 
     def quit(self):
         self.quit_called = True
