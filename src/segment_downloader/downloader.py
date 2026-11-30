@@ -226,7 +226,7 @@ class SegmentDownloader:
         except IndexError as exc:
             raise SegmentDownloaderException(
                 f"Can't read the leaderboard table ({exc}). Either Strava changed the document structure or, more likely, an invalid segment ID was provided."
-            )
+            ) from exc
 
         return leaderboard_data
 
@@ -361,7 +361,7 @@ class SegmentDownloader:
             self.__write_to_csv()
         except WebDriverException as exc:
             raise SegmentDownloaderException(
-                f"Can't close the driver ({exc.msg})."
+                f"Can't scrape the leaderboard ({exc.msg})."
             ) from exc
 
     def __add_attributes(self) -> None:
@@ -410,7 +410,7 @@ class SegmentDownloader:
         filename: str = f"leaderboard_{self.segment_id}.csv"
 
         try:
-            with open(filename, "w", encoding="utf-8") as csvfile:
+            with open(filename, "w", encoding="utf-8", newline="") as csvfile:
                 writer = csv.DictWriter(csvfile, fieldnames=field_names)
                 writer.writeheader()
                 writer.writerows(self.leaderboard_data[(None, None, None)])
