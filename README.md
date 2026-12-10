@@ -53,13 +53,37 @@ The progress is saved to the file `state.json` after every page, so `--resume` a
 script stopped because of an error (e.g. a rate limit or a network problem). The file is removed once
 the CSV file has been written.
 
-Furthermore, Strava enforces a rate limit to prevent people from accessing their site too frequently. Again, that 
-works against us. If that rate limit kicks in, the website freezes in state "Loading". The script will typically 
-throw the following error message:
+### When Strava blocks access
+
+The script recognises when Strava refuses access: a rate limit (HTTP 429), bot protection (HTTP 403 or an HTML
+page instead of leaderboard data), a server or gateway error (HTTP 5xx) or a failed request. It also recognises
+when Strava silently stops delivering data: the next page is empty although the leaderboard has more entries, or
+it only repeats entries already read. (Single repeated entries, caused by someone setting a new time while the
+leaderboard is being read, are simply dropped.) In all these cases the script stops without losing anything and
+tells you how far it got:
+
+```
+Strava is blocking access (HTTP status 429).
+The progress is saved (3 of 35 phases complete, 12 page(s) of phase 4). Continue once Strava allows access again, e.g. in an hour:
+  segment_downloader 12345678 --resume
+or let the program wait and retry with --wait HOURS.
+```
+
+The exit code is 3 in this case, so scripts can tell a block from other errors (exit code 1).
+
+With `--wait HOURS`, the script doesn't stop but waits and retries on its own, up to `HOURS` in total. It waits as
+long as Strava asks (`Retry-After` header), otherwise 5 minutes, then 10, 20, 40 and at most 60 minutes between
+attempts. The progress is saved while it waits, so Ctrl+C is safe at any time.
 
 ```bash
-Error: Can't navigate to the next page (Element <a href="/segments/..."> is not clickable at point (856,935) because another element <div class="loading-panel"> obscures it).
+# Wait up to 24 hours for Strava to allow access again
+segment_downloader 12345678 --wait 24
 ```
+
+`--delay SECONDS` sets the pause between two requests (default: 1 second). A longer pause makes blocks less likely.
+
+If Strava logs the session out during a download, the script stops with a hint to run
+`segment_downloader_authenticate` again; then continue with `--resume`.
 
 
 Please refer to section [Usage with large segments](#usage-with-large-segments) for further details how to deal with
@@ -190,8 +214,9 @@ bash segment_downloader 12345678 --filter-sex "Men" --filter-age "25 to 34,35 to
 
 To work around Strava's rate limit we recommend the following strategy:
 
-1. Download the segment in smaller chunks. When Strava blocks the script, it stops with an error message. The pages downloaded
-   so far are kept in `state.json`, so you can continue later with `--resume`.
+1. Download the segment in smaller chunks. When Strava blocks the script, it stops (exit code 3) or, with `--wait HOURS`,
+   waits until access is possible again. The pages downloaded so far are kept in `state.json`, so you can continue later
+   with `--resume`. See [When Strava blocks access](#when-strava-blocks-access).
 2. You can use Ctrl+C and then the `resume` option to interrupt and resume the download. Then, possibly interrupt again and resume again etc.
 3. This can be automated with a tool like `gtimeout`. The following example illustrates how to download a large segment in junks of 10 minutes.
 
@@ -219,8 +244,8 @@ page being downloaded. Of course above mentioned approach could also be implemen
 - The script uses the Firefox browser with your Strava login. It opens the segment page and then
   requests the leaderboard data from the same endpoint Strava's page uses
   (`/frontend/segments/<id>/leaderboard`), page by page and once per category, with a short pause between
-  requests to stay below Strava's rate limit. If Strava's rate limit is hit anyway, the script stops; continue
-  later with `--resume`.
+  requests to stay below Strava's rate limit. If Strava blocks access anyway, the script stops (or waits with
+  `--wait`); continue later with `--resume`.
 - Columns of the CSV file: Position, Rank (Strava's rank, ties share a rank), Name, Date (YYYY-MM-DD),
   Speed (km/h), Heart rate (bpm), Power (W, only when measured with a power meter), VAM (m/h),
   Time, Sex, Age group, Weight group, Athlete ID, Activity ID. Values are independent of your account's units.

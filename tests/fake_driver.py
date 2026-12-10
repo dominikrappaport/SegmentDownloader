@@ -21,6 +21,28 @@ from segment_downloader.constants import (
 )
 
 PER_PAGE = 25
+STRAVA = "https://www.strava.com"
+
+
+def blocked_answer(
+    status: int,
+    body: str = "Too Many Requests",
+    content_type: str = "text/plain",
+    retry_after: Optional[str] = None,
+    url: Optional[str] = None,
+) -> Dict[str, Any]:
+    """An answer of the leaderboard endpoint as FETCH_SCRIPT returns it."""
+    answer = {
+        "status": status,
+        "body": body,
+        "contentType": content_type,
+        "retryAfter": retry_after,
+    }
+    if url is not None:
+        answer["url"] = url
+    return answer
+
+
 SEGMENT_ID = "42"
 
 
@@ -82,7 +104,14 @@ class FakeDriver:
     """Simulated Firefox driver.
 
     interrupt_at: raise KeyboardInterrupt at the n-th leaderboard request
-    fail_at: answer the n-th leaderboard request with fail_status
+    fail_requests: answer these leaderboard requests (numbers, starting at 1) with
+        `failure` instead of data; fail_at is a shortcut for a single request
+    failure: the answer to failing requests, as FETCH_SCRIPT returns it
+    empty_requests: answer these requests with an empty page (silent block)
+    repeat_requests: answer these requests with the first page again
+    shift_before: before this request, a new athlete takes the lead (the
+        leaderboard shifts by one entry)
+    omit_total: leave out totalCount
     snake_case: answer with snake_case keys instead of camelCase
     available_age_groups: the age group filter values the segment page offers
     no_leaderboard: the segment page has no leaderboard (invalid segment ID)
@@ -94,8 +123,12 @@ class FakeDriver:
         self.title = ""
         self.requests: List[str] = []
         self.interrupt_at: Optional[int] = None
-        self.fail_at: Optional[int] = None
-        self.fail_status = 429
+        self.fail_requests: set = set()
+        self.empty_requests: set = set()
+        self.repeat_requests: set = set()
+        self.shift_before: Optional[int] = None
+        self.omit_total = False
+        self.failure: Dict[str, Any] = blocked_answer(429)
         self.snake_case = False
         self.available_age_groups = [v for v in AGE_GROUP_FILTER_VALUES.values()]
         self.no_leaderboard = False
@@ -128,22 +161,52 @@ class FakeDriver:
         number = len(self.requests)
         if self.interrupt_at == number:
             raise KeyboardInterrupt
-        if self.fail_at == number:
-            return {"status": self.fail_status, "body": "Too Many Requests"}
+        if number in self.fail_requests:
+            return {"url": STRAVA + url, **self.failure}
+        if self.shift_before == number:
+            self.athletes.append(
+                {
+                    **self.athletes[0],
+                    "id": 999999,
+                    "activity": 1,
+                    "name": "New Leader",
+                    "elapsed": 1,
+                }
+            )
 
         parts = urlsplit(url)
         assert parts.path == f"/frontend/segments/{SEGMENT_ID}/leaderboard", url
         query = {k: v[0] for k, v in parse_qs(parts.query).items()}
         athletes = self.leaderboard(query)
         page = int(query["page"])
+        if number in self.repeat_requests:
+            page = 1
         start = (page - 1) * PER_PAGE
         efforts = [
             effort_json(a, start + i + 1, self.snake_case)
             for i, a in enumerate(athletes[start : start + PER_PAGE])
         ]
+        if number in self.empty_requests:
+            efforts = []
         key = "total_count" if self.snake_case else "totalCount"
-        body = {"leaderboard": efforts, key: len(athletes)}
-        return {"status": 200, "body": json.dumps(body)}
+        body = {"leaderboard": efforts}
+        if not self.omit_total:
+            body[key] = len(athletes)
+        return {
+            "status": 200,
+            "body": json.dumps(body),
+            "url": STRAVA + url,
+            "contentType": "application/json; charset=utf-8",
+            "retryAfter": None,
+        }
+
+    @property
+    def fail_at(self) -> Optional[int]:
+        return min(self.fail_requests) if self.fail_requests else None
+
+    @fail_at.setter
+    def fail_at(self, number: Optional[int]) -> None:
+        self.fail_requests = {number} if number is not None else set()
 
     def execute_script(self, script: str, *args):
         if script == downloader.PAGE_PROPS_SCRIPT:

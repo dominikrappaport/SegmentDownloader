@@ -22,3 +22,11 @@ def fake_driver(monkeypatch):
     )
     monkeypatch.setattr(downloader, "REQUEST_DELAY", 0)
     return driver
+
+
+@pytest.fixture
+def sleeps(monkeypatch):
+    """Record the pauses instead of sleeping."""
+    recorded = []
+    monkeypatch.setattr(downloader.time, "sleep", recorded.append)
+    return recorded
