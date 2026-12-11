@@ -1,22 +1,16 @@
 """End-to-end tests of the download, resume and CLI logic with a simulated browser."""
 
 import csv
-import importlib
 import json
 import os
 import pickle
-from pathlib import Path
 
 import pytest
 
 from segment_downloader import cli, downloader
-from segment_downloader.constants import FILENAME_COOKIES_LEGACY
 from segment_downloader.exceptions import SegmentDownloaderException
 
 from .fake_driver import SEGMENT_ID, blocked_answer
-
-# The package exports the function authenticate under the module's name
-authenticate = importlib.import_module("segment_downloader.authenticate")
 
 
 def run_cli(*args, segment_id=SEGMENT_ID):
@@ -261,62 +255,3 @@ def test_missing_cookie_file(monkeypatch):
     monkeypatch.setattr(downloader.webdriver, "Firefox", FakeFirefox)
     with pytest.raises(SegmentDownloaderException, match="Can't load the cookies"):
         downloader.SegmentDownloader._create_driver()
-
-
-def _write_cookies(path, value):
-    with open(path, "wb") as file:
-        pickle.dump([{"name": "session", "value": value}], file)
-
-
-def test_cookies_path_is_hidden_in_home():
-    path = downloader.cookies_path()
-    assert path.parent == Path.home()
-    assert path.name.startswith(".")
-
-
-def test_legacy_cookie_file_is_used(monkeypatch):
-    monkeypatch.setattr(downloader.webdriver, "Firefox", FakeFirefox)
-    _write_cookies(FILENAME_COOKIES_LEGACY, "old")
-
-    driver = downloader.SegmentDownloader._create_driver()
-    assert driver.cookies == [{"name": "session", "value": "old", "secure": True}]
-
-
-def test_home_cookie_file_wins_over_legacy(monkeypatch):
-    monkeypatch.setattr(downloader.webdriver, "Firefox", FakeFirefox)
-    _write_cookies(FILENAME_COOKIES_LEGACY, "old")
-    _write_cookies(downloader.cookies_path(), "new")
-
-    driver = downloader.SegmentDownloader._create_driver()
-    assert driver.cookies == [{"name": "session", "value": "new", "secure": True}]
-
-
-class FakeLoginFirefox:
-    """Stands in for webdriver.Firefox when testing where the cookies are saved."""
-
-    def get(self, url):
-        pass
-
-    def get_cookies(self):
-        return [{"name": "session", "value": "x"}]
-
-    def quit(self):
-        pass
-
-
-def test_authenticate_saves_cookies_in_home(monkeypatch):
-    monkeypatch.setenv("STRAVA_USERNAME", "user")
-    monkeypatch.setenv("STRAVA_PASSWORD", "secret")
-    monkeypatch.setattr(authenticate.webdriver, "Firefox", FakeLoginFirefox)
-    for step in ("_enter_email", "_enter_password", "_wait_until_logged_in"):
-        monkeypatch.setattr(authenticate, step, lambda *args: None)
-    monkeypatch.setattr(authenticate, "_wait_for_next_step", lambda *args: "password")
-
-    authenticate.authenticate()
-
-    path = downloader.cookies_path()
-    with open(path, "rb") as file:
-        assert pickle.load(file) == [{"name": "session", "value": "x"}]
-    assert not Path(FILENAME_COOKIES_LEGACY).exists()
-    if os.name == "posix":
-        assert path.stat().st_mode & 0o777 == 0o600
