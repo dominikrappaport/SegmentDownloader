@@ -3,12 +3,31 @@
 Written by Dominik Rappaport, dominik@rappaport.at, 2024
 """
 
-from typing import Dict, List
+from pathlib import Path
+from typing import Dict, List, Optional
 
 FILENAME_STATE = "state.json"
 # State file written by versions up to 0.1.3, which can't be resumed any more
 FILENAME_STATE_LEGACY = "state.pkl"
-FILENAME_COOKIES = "cookies.pkl"
+# Cookie file, hidden in the user's home directory so the tools work from any directory
+FILENAME_COOKIES = ".segment_downloader_cookies.pkl"
+# Cookie file written by versions up to 0.3.0 to the current directory
+FILENAME_COOKIES_LEGACY = "cookies.pkl"
+
+
+def cookies_path() -> Path:
+    """Return the path the authentication cookies are saved to."""
+    return Path.home() / FILENAME_COOKIES
+
+
+def find_cookies_file() -> Optional[Path]:
+    """Return the cookie file to load: the one in the home directory, otherwise
+    the one in the current directory written by older versions, or None."""
+    for path in (cookies_path(), Path(FILENAME_COOKIES_LEGACY)):
+        if path.is_file():
+            return path
+    return None
+
 
 CATEGORIES_SEX: List[str] = ["Men", "Women"]
 CATEGORIES_AGE: List[str] = [

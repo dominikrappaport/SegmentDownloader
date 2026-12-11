@@ -15,6 +15,7 @@ from .constants import (
     CATEGORIES_WEIGHT,
     FILENAME_COOKIES,
     FILENAME_STATE,
+    cookies_path,
 )
 from .downloader import SegmentDownloader
 from .exceptions import SegmentDownloaderException
@@ -25,6 +26,7 @@ __all__ = [
     "SegmentDownloaderException",
     "FILENAME_STATE",
     "FILENAME_COOKIES",
+    "cookies_path",
     "CATEGORIES_SEX",
     "CATEGORIES_AGE",
     "CATEGORIES_WEIGHT",
