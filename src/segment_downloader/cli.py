@@ -5,40 +5,48 @@ Written by Dominik Rappaport, dominik@rappaport.at, 2024
 
 import argparse
 import logging
-import os
+import math
 import sys
-from typing import Callable, List, Optional
+from collections.abc import Callable
+from pathlib import Path
 
 from .constants import (
     CATEGORIES_AGE,
     CATEGORIES_SEX,
     CATEGORIES_WEIGHT,
-    FILENAME_STATE,
+    csv_path,
+    state_path,
 )
 from .downloader import SegmentDownloader
 from .exceptions import AccessBlockedException, SegmentDownloaderException
 
+logger = logging.getLogger(__name__)
+
+# Exit code for errors
+EXIT_ERROR = 1
 # Exit code when Strava blocks access. The progress is saved; scripts can wait and
 # call the program again with --resume.
 EXIT_BLOCKED = 3
+# Exit code after Ctrl+C (128 + SIGINT, as shells report it)
+EXIT_INTERRUPTED = 130
 
 
 def segment_id_type(value: str) -> str:
     """argparse type for a segment ID: a positive number, kept as a string."""
-    if not value.isdigit():
+    if not (value.isascii() and value.isdecimal()):
         raise argparse.ArgumentTypeError(
             f"invalid segment ID: {value!r} (must be a number)"
         )
     return value
 
 
-def category_list_type(valid_categories: List[str]) -> Callable[[str], List[str]]:
+def category_list_type(valid_categories: list[str]) -> Callable[[str], list[str]]:
     """Return an argparse type for a comma-separated list of categories.
 
     :param valid_categories: The allowed values
     :return: A function converting the argument into a list of valid categories"""
 
-    def parse(value: str) -> List[str]:
+    def parse(value: str) -> list[str]:
         values = [v.strip() for v in value.split(",") if v.strip()]
         invalid_values = [v for v in values if v not in valid_categories]
         if invalid_values:
@@ -52,13 +60,15 @@ def category_list_type(valid_categories: List[str]) -> Callable[[str], List[str]
 
 
 def non_negative_float(value: str) -> float:
-    """argparse type for a number >= 0."""
+    """argparse type for a finite number >= 0."""
     try:
         number = float(value)
     except ValueError:
         number = -1
-    if number < 0:
-        raise argparse.ArgumentTypeError(f"invalid value: {value!r} (must be >= 0)")
+    if not math.isfinite(number) or number < 0:
+        raise argparse.ArgumentTypeError(
+            f"invalid value: {value!r} (must be a number >= 0)"
+        )
     return number
 
 
@@ -90,6 +100,29 @@ def build_parser() -> argparse.ArgumentParser:
         type=category_list_type(CATEGORIES_WEIGHT),
         default=[],
         help=f"Filter by weight group. Comma-separated values from: {', '.join(CATEGORIES_WEIGHT)}",
+    )
+    parser.add_argument(
+        "-o",
+        "--output",
+        type=Path,
+        default=None,
+        metavar="FILE",
+        help="The CSV file to write (default: leaderboard_<segment ID>.csv). With "
+        "--resume, the file given when the download was started.",
+    )
+    parser.add_argument(
+        "--force",
+        action="store_true",
+        help="Overwrite the CSV file if it exists. Without it, the program stops "
+        "before downloading anything.",
+    )
+    parser.add_argument(
+        "--no-escape-formulas",
+        dest="escape_formulas",
+        action="store_false",
+        help="Write athlete names exactly as on Strava. By default, a name starting "
+        "with =, +, - or @ gets a leading apostrophe, so spreadsheet programs "
+        "don't run it as a formula.",
     )
     parser.add_argument(
         "--headless",
@@ -129,28 +162,22 @@ def build_parser() -> argparse.ArgumentParser:
 
 def check_resume_arguments(
     segment_id: str,
-    sex_filters: List[str],
-    age_filters: List[str],
-    weight_filters: List[str],
+    sex_filters: list[str],
+    age_filters: list[str],
+    weight_filters: list[str],
 ) -> None:
     """Make sure the arguments given with --resume match the saved download.
 
-    :exception SegmentDownloaderException: If the segment ID or the filters differ
-    from the saved state"""
-    state = SegmentDownloader.read_state()
-
-    if state["segment_id"] != segment_id:
-        raise SegmentDownloaderException(
-            f"The saved download is for segment {state['segment_id']}, "
-            f"not {segment_id}."
-        )
+    :exception SegmentDownloaderException: If there is no saved download of the
+    segment or the filters differ from the saved state"""
+    state = SegmentDownloader.read_state(segment_id)
 
     for name, given, saved in (
         ("sex", sex_filters, state["sex_filters"]),
         ("age", age_filters, state["age_filters"]),
         ("weight", weight_filters, state["weight_filters"]),
     ):
-        if given and given != saved:
+        if given and sorted(given) != sorted(saved):
             raise SegmentDownloaderException(
                 f"The {name} filter can't be changed when resuming "
                 f"(saved: {', '.join(saved)})."
@@ -170,7 +197,24 @@ def save_debug_info(leaderboard: SegmentDownloader) -> None:
         )
 
 
-def main(argv: Optional[List[str]] = None) -> None:
+def output_file(args: argparse.Namespace) -> Path:
+    """Return the CSV file the download will write.
+
+    :exception SegmentDownloaderException: If it exists and --force wasn't given"""
+    output = args.output
+    if output is None and args.resume:
+        saved = SegmentDownloader.read_state(args.segment_id).get("output")
+        output = Path(saved) if saved else None
+    output = output or csv_path(args.segment_id)
+    if output.exists() and not args.force:
+        raise SegmentDownloaderException(
+            f"{output} already exists. Use --force to overwrite it or --output to "
+            "choose another file."
+        )
+    return output
+
+
+def main(argv: list[str] | None = None) -> None:
     """Main function to download the leaderboard data."""
     args = build_parser().parse_args(argv)
 
@@ -188,33 +232,36 @@ def main(argv: Optional[List[str]] = None) -> None:
             check_resume_arguments(
                 args.segment_id, args.filter_sex, args.filter_age, args.filter_weight
             )
-            leaderboard = SegmentDownloader.load_state(
-                headless=args.headless,
-                request_delay=args.delay,
-                max_wait=args.wait * 3600,
-            )
+        output = output_file(args)
+        options = {
+            "headless": args.headless,
+            "request_delay": args.delay,
+            "max_wait": args.wait * 3600,
+            "output": output,
+            "escape_formulas": args.escape_formulas,
+        }
+        if args.resume:
+            leaderboard = SegmentDownloader.load_state(args.segment_id, **options)
         else:
             leaderboard = SegmentDownloader(
                 args.segment_id,
                 sex_filters=args.filter_sex or None,
                 age_filters=args.filter_age or None,
                 weight_filters=args.filter_weight or None,
-                headless=args.headless,
-                request_delay=args.delay,
-                max_wait=args.wait * 3600,
+                **options,
             )
 
         with leaderboard:
-            # Print filter information
             if (
                 leaderboard.sex_filters != CATEGORIES_SEX
                 or leaderboard.age_filters != CATEGORIES_AGE
                 or leaderboard.weight_filters != CATEGORIES_WEIGHT
             ):
-                print(
-                    f"Applying filters - Sex: {leaderboard.sex_filters}, "
-                    f"Age: {leaderboard.age_filters}, "
-                    f"Weight: {leaderboard.weight_filters}"
+                logger.info(
+                    "Applying filters - Sex: %s, Age: %s, Weight: %s",
+                    ", ".join(leaderboard.sex_filters),
+                    ", ".join(leaderboard.age_filters),
+                    ", ".join(leaderboard.weight_filters),
                 )
 
             try:
@@ -237,16 +284,16 @@ def main(argv: Optional[List[str]] = None) -> None:
                 raise
     except KeyboardInterrupt:
         # The state is saved after every page, so there is nothing to save here.
-        if os.path.exists(FILENAME_STATE):
+        if state_path(args.segment_id).exists():
             print(
                 "\nInterrupted. Continue the download with --resume.", file=sys.stderr
             )
         else:
             print("\nInterrupted before the first page was saved.", file=sys.stderr)
-        sys.exit(0)
+        sys.exit(EXIT_INTERRUPTED)
     except SegmentDownloaderException as exc:
         print(f"Error: {exc}", file=sys.stderr)
-        sys.exit(1)
+        sys.exit(EXIT_ERROR)
 
 
 if __name__ == "__main__":

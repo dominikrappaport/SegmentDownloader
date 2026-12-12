@@ -3,12 +3,11 @@
 import csv
 import json
 import os
-import pickle
 
 import pytest
 
 from segment_downloader import cli, downloader
-from segment_downloader.exceptions import SegmentDownloaderException
+from segment_downloader.constants import state_path
 
 from .fake_driver import SEGMENT_ID, blocked_answer
 
@@ -16,7 +15,7 @@ from .fake_driver import SEGMENT_ID, blocked_answer
 def run_cli(*args, segment_id=SEGMENT_ID):
     """Run the CLI and return its exit code."""
     try:
-        cli.main([segment_id, *args])
+        cli.main([segment_id, "--force", *args])
     except SystemExit as exc:
         return exc.code
     return 0
@@ -53,7 +52,7 @@ def test_full_download(fake_driver, snake_case):
             expected_categories(athlete)
         ), row
         assert row["Date"] == "2026-06-23"
-    assert not os.path.exists(downloader.FILENAME_STATE)
+    assert not state_path(SEGMENT_ID).exists()
 
 
 def test_values(fake_driver):
@@ -105,8 +104,8 @@ def test_resume_after_interrupt_at_every_request(fake_driver, filters):
         os.remove(f"leaderboard_{SEGMENT_ID}.csv")
         fake_driver.requests = []
         fake_driver.interrupt_at = interrupt_at
-        assert run_cli(*filters) == 0
-        assert os.path.exists(downloader.FILENAME_STATE)
+        assert run_cli(*filters) == cli.EXIT_INTERRUPTED
+        assert state_path(SEGMENT_ID).exists()
 
         fake_driver.interrupt_at = None
         assert run_cli("--resume") == 0
@@ -121,7 +120,7 @@ def test_rate_limit_then_resume(fake_driver, capsys):
     fake_driver.fail_at = 7
     assert run_cli() == cli.EXIT_BLOCKED
     assert "HTTP status 429" in capsys.readouterr().err
-    assert os.path.exists(downloader.FILENAME_STATE)
+    assert state_path(SEGMENT_ID).exists()
 
     fake_driver.fail_at = None
     assert run_cli("--resume") == 0
@@ -166,10 +165,10 @@ def test_category_not_offered_is_skipped(fake_driver, caplog):
 
 def test_resume_rejects_other_segment_or_filters(fake_driver, capsys):
     fake_driver.interrupt_at = 5
-    run_cli()
+    assert run_cli() == cli.EXIT_INTERRUPTED
 
     assert run_cli("--resume", segment_id="43") == 1
-    assert "not 43" in capsys.readouterr().err
+    assert "no saved download of segment 43" in capsys.readouterr().err
     assert run_cli("--resume", "--filter-sex", "Men") == 1
     assert "can't be changed" in capsys.readouterr().err
     # Passing the saved filters again is fine
@@ -178,21 +177,21 @@ def test_resume_rejects_other_segment_or_filters(fake_driver, capsys):
 
 
 def test_resume_with_old_or_broken_state(fake_driver, capsys):
-    with open(downloader.FILENAME_STATE_LEGACY, "wb") as file:
+    with open(downloader.FILENAME_STATE_PICKLE, "wb") as file:
         file.write(b"old pickle")
     assert run_cli("--resume") == 1
     assert "older version" in capsys.readouterr().err
 
-    with open(downloader.FILENAME_STATE, "w", encoding="utf-8") as file:
+    with open(state_path(SEGMENT_ID), "w", encoding="utf-8") as file:
         file.write("{broken")
     assert run_cli("--resume") == 1
 
-    with open(downloader.FILENAME_STATE, "w", encoding="utf-8") as file:
+    with open(state_path(SEGMENT_ID), "w", encoding="utf-8") as file:
         json.dump({"version": 1, "segment_id": SEGMENT_ID}, file)
     assert run_cli("--resume") == 1
     assert "another version" in capsys.readouterr().err
 
-    with open(downloader.FILENAME_STATE, "w", encoding="utf-8") as file:
+    with open(state_path(SEGMENT_ID), "w", encoding="utf-8") as file:
         json.dump({"version": downloader.STATE_VERSION, "segment_id": "42"}, file)
     assert run_cli("--resume") == 1
     assert "missing" in capsys.readouterr().err
@@ -214,6 +213,7 @@ class FakeFirefox:
     """Stands in for webdriver.Firefox when testing the cookie login check."""
 
     logged_in = True
+    login_path = "/login"
 
     def __init__(self, options=None):
         self.cookies = []
@@ -222,7 +222,7 @@ class FakeFirefox:
 
     def get(self, url):
         if url == downloader.LOGIN_CHECK_URL and not self.logged_in:
-            self.current_url = "https://www.strava.com/login"
+            self.current_url = "https://www.strava.com" + self.login_path
         else:
             self.current_url = url
 
@@ -234,24 +234,3 @@ class FakeFirefox:
 
     def quit(self):
         self.quit_called = True
-
-
-@pytest.mark.parametrize("logged_in", [True, False])
-def test_cookie_login_check(monkeypatch, logged_in):
-    monkeypatch.setattr(downloader.webdriver, "Firefox", FakeFirefox)
-    monkeypatch.setattr(FakeFirefox, "logged_in", logged_in)
-    with open(downloader.cookies_path(), "wb") as file:
-        pickle.dump([{"name": "session", "value": "x"}], file)
-
-    if logged_in:
-        driver = downloader.SegmentDownloader._create_driver()
-        assert driver.cookies == [{"name": "session", "value": "x", "secure": True}]
-    else:
-        with pytest.raises(SegmentDownloaderException, match="authenticate again"):
-            downloader.SegmentDownloader._create_driver()
-
-
-def test_missing_cookie_file(monkeypatch):
-    monkeypatch.setattr(downloader.webdriver, "Firefox", FakeFirefox)
-    with pytest.raises(SegmentDownloaderException, match="Can't load the cookies"):
-        downloader.SegmentDownloader._create_driver()

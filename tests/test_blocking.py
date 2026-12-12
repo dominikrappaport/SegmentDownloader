@@ -10,6 +10,7 @@ from email.utils import format_datetime
 import pytest
 
 from segment_downloader import cli, downloader
+from segment_downloader.constants import state_path
 from segment_downloader.exceptions import (
     AccessBlockedException,
     SegmentDownloaderException,
@@ -21,7 +22,7 @@ from .fake_driver import SEGMENT_ID, STRAVA, blocked_answer
 
 def run_cli(*args):
     try:
-        cli.main([SEGMENT_ID, *args])
+        cli.main([SEGMENT_ID, "--force", *args])
     except SystemExit as exc:
         return exc.code
     return 0
@@ -89,6 +90,8 @@ def test_retry_after():
     in_ten_minutes = datetime.now(timezone.utc) + timedelta(minutes=10)
     seconds = downloader.parse_retry_after(format_datetime(in_ten_minutes, True))
     assert 590 <= seconds <= 600
+    # A date without time zone ("-0000") in the past means: try again now
+    assert downloader.parse_retry_after("Wed, 21 Oct 2015 07:28:00 -0000") == 0
 
 
 # --- Stopping with a clean state ------------------------------------------------
@@ -125,7 +128,7 @@ def test_block_at_the_very_first_request_can_be_resumed(fake_driver):
     fake_driver.requests = []
     fake_driver.fail_at = 1
     assert run_cli() == cli.EXIT_BLOCKED
-    with open(downloader.FILENAME_STATE, encoding="utf-8") as file:
+    with open(state_path(SEGMENT_ID), encoding="utf-8") as file:
         state = json.load(file)
     assert (state["completed_phase"], state["completed_page"]) == (0, 0)
 
@@ -151,7 +154,7 @@ def test_session_expired_during_download(fake_driver, capsys):
     fake_driver.fail_at = 5
     assert run_cli() == 1
     assert "authenticate again" in capsys.readouterr().err
-    assert os.path.exists(downloader.FILENAME_STATE)
+    assert os.path.exists(state_path(SEGMENT_ID))
 
 
 # --- Waiting until access is possible again (--wait) ----------------------------
@@ -199,7 +202,8 @@ def test_without_wait_there_is_no_waiting(fake_driver, sleeps):
 
 def test_delay_option(fake_driver, sleeps):
     assert run_cli("--delay", "2.5", "--filter-sex", "Men", "--filter-age", "75+") == 0
-    assert sleeps and set(sleeps) == {2.5}
+    assert sleeps
+    assert set(sleeps) == {2.5}
 
 
 @pytest.mark.parametrize("option", ["--wait", "--delay"])
@@ -225,7 +229,7 @@ def test_no_new_data_is_a_block(fake_driver, capsys, kind):
     expected = "no data on page 3" if kind == "empty_requests" else "only repeats"
     assert expected in err
     assert not os.path.exists(f"leaderboard_{SEGMENT_ID}.csv")
-    with open(downloader.FILENAME_STATE, encoding="utf-8") as file:
+    with open(state_path(SEGMENT_ID), encoding="utf-8") as file:
         state = json.load(file)
     # Pages 1 and 2 of the first phase are saved, nothing of the bad answers
     assert (state["completed_phase"], state["completed_page"]) == (0, 2)

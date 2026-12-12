@@ -1,0 +1,18 @@
+# Keeps the GitHub Actions (pinned to commit SHAs) and the Python dependencies in
+# uv.lock up to date with weekly pull requests.
+version: 2
+updates:
+  - package-ecosystem: github-actions
+    directory: /
+    schedule:
+      interval: weekly
+    groups:
+      actions:
+        patterns: ["*"]
+  - package-ecosystem: uv
+    directory: /
+    schedule:
+      interval: weekly
+    groups:
+      python:
+        patterns: ["*"]

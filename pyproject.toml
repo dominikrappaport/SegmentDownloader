@@ -1,12 +1,37 @@
 [project]
 name = "segment_downloader"
-version = "0.4.1"
+version = "0.5.0"
 description = "Allows to fully download a Strava leaderboard and saves it into a CSV file for further statistical analysis"
 readme = "README.md"
 requires-python = ">=3.10"
-dependencies = [
-    "selenium~=4.25.0",
+license = "MIT"
+license-files = ["LICENSE"]
+authors = [{ name = "Dominik Rappaport", email = "dominik@rappaport.at" }]
+keywords = ["download", "strava", "leaderboards", "screen-scraping"]
+classifiers = [
+    "Development Status :: 4 - Beta",
+    "Environment :: Console",
+    "Intended Audience :: End Users/Desktop",
+    "Intended Audience :: Science/Research",
+    "Operating System :: OS Independent",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3 :: Only",
+    "Programming Language :: Python :: 3.10",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
+    "Programming Language :: Python :: 3.14",
+    "Topic :: Utilities",
 ]
+dependencies = [
+    "selenium>=4.25,<5",
+]
+
+[project.urls]
+Homepage = "https://github.com/dominikrappaport/SegmentDownloader"
+Source = "https://github.com/dominikrappaport/SegmentDownloader"
+Issues = "https://github.com/dominikrappaport/SegmentDownloader/issues"
+Changelog = "https://github.com/dominikrappaport/SegmentDownloader/releases"
 
 [project.scripts]
 segment_downloader = "segment_downloader.cli:main"
@@ -14,20 +39,40 @@ segment_downloader_authenticate = "segment_downloader.authenticate:main"
 
 [dependency-groups]
 dev = [
+    "mypy>=1.13",
     "pytest>=8",
+    "pytest-cov>=6",
     "ruff>=0.8",
 ]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
 
+[tool.coverage.run]
+branch = true
+source = ["segment_downloader"]
+
 [tool.ruff]
 line-length = 88
 
 [tool.ruff.lint]
-select = ["E", "F", "I", "B"]
+# E/F: pycodestyle and pyflakes, I: imports, B: bugbear, UP: Python 3.10 syntax,
+# SIM: simplifications, S: security (bandit), PT: pytest style
+select = ["E", "F", "I", "B", "UP", "SIM", "S", "PT"]
 # Long help texts and error messages
 ignore = ["E501"]
+
+[tool.ruff.lint.per-file-ignores]
+# Tests use assert and fake data such as passwords
+"tests/**" = ["S101", "S105", "S106"]
+"e2e/**" = ["S101"]
+
+[tool.mypy]
+python_version = "3.10"
+files = ["src"]
+warn_unused_ignores = true
+warn_redundant_casts = true
+check_untyped_defs = true
 
 [build-system]
 requires = ["uv_build>=0.9.1,<0.10.0"]
