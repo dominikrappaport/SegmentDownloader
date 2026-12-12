@@ -8,7 +8,11 @@ import os
 import pickle
 
 from selenium import webdriver
-from selenium.common.exceptions import TimeoutException
+from selenium.common.exceptions import (
+    ElementClickInterceptedException,
+    TimeoutException,
+    WebDriverException,
+)
 from selenium.webdriver.common.by import By
 from selenium.webdriver.firefox.options import Options as FirefoxOptions
 from selenium.webdriver.support import expected_conditions as EC
@@ -56,6 +60,32 @@ CAPTCHA_FRAME = (
     'iframe[src*="challenges.cloudflare.com"], iframe[src*="arkoselabs"]',
 )
 
+# Strava's cookie consent banner (Cookiebot). In a fresh browser profile it covers
+# the login form until it is answered. We decline all optional cookies; the login
+# only needs the necessary ones.
+COOKIE_DIALOG = (By.ID, "CybotCookiebotDialog")
+COOKIE_DECLINE = (
+    By.CSS_SELECTOR,
+    "#CybotCookiebotDialogBodyButtonDecline, "
+    "#CybotCookiebotDialogBodyLevelButtonLevelOptinDeclineAll",
+)
+COOKIE_BANNER_TIMEOUT = 5
+# Fallback if the decline button isn't found: answer through Cookiebot's
+# JavaScript API (only necessary cookies) and remove the banner from the page.
+DISMISS_COOKIE_BANNER_SCRIPT = """
+if (window.Cookiebot && typeof window.Cookiebot.submitCustomConsent === "function") {
+    try {
+        window.Cookiebot.submitCustomConsent(false, false, false);
+    } catch (error) {}
+}
+for (const id of ["CybotCookiebotDialog", "CybotCookiebotDialogBodyUnderlay"]) {
+    const element = document.getElementById(id);
+    if (element) {
+        element.remove();
+    }
+}
+"""
+
 
 class AuthenticationError(Exception):
     """Raised when the login on Strava.com could not be completed."""
@@ -69,6 +99,31 @@ class InteractionRequiredError(AuthenticationError):
 def _captcha_shown(driver) -> bool:
     """Return whether the page shows a captcha."""
     return any(frame.is_displayed() for frame in driver.find_elements(*CAPTCHA_FRAME))
+
+
+def _dismiss_cookie_banner(driver) -> None:
+    """Decline the optional cookies, so the banner no longer covers the page."""
+    buttons = [b for b in driver.find_elements(*COOKIE_DECLINE) if b.is_displayed()]
+    if buttons:
+        try:
+            buttons[0].click()
+            WebDriverWait(driver, COOKIE_BANNER_TIMEOUT).until(
+                EC.invisibility_of_element_located(COOKIE_DIALOG)
+            )
+            return
+        except (WebDriverException, TimeoutException):
+            pass
+    driver.execute_script(DISMISS_COOKIE_BANNER_SCRIPT)
+
+
+def _click(driver, element) -> None:
+    """Click an element. If the cookie banner (or anything else) covers it,
+    dismiss the banner and try once more."""
+    try:
+        element.click()
+    except ElementClickInterceptedException:
+        _dismiss_cookie_banner(driver)
+        element.click()
 
 
 def _alert_text(driver) -> str:
@@ -94,11 +149,11 @@ def _enter_email(driver, wait, email: str):
                 "protection). It can't be solved in an automated run."
             ) from None
         _fail(driver, f"The login page {LOGIN_URL} shows no email field.")
-    email_input.click()
+    _click(driver, email_input)
     email_input.send_keys(email)
     # The button stays disabled until the page's JavaScript has loaded and the
     # email is valid. Clicking it earlier silently does nothing.
-    wait.until(EC.element_to_be_clickable(EMAIL_SUBMIT)).click()
+    _click(driver, wait.until(EC.element_to_be_clickable(EMAIL_SUBMIT)))
 
 
 def _wait_for_next_step(driver, wait) -> str:
@@ -125,9 +180,9 @@ def _wait_for_next_step(driver, wait) -> str:
 
 def _enter_password(driver, wait, password: str):
     password_input = wait.until(EC.element_to_be_clickable(PASSWORD_INPUT))
-    password_input.click()
+    _click(driver, password_input)
     password_input.send_keys(password)
-    wait.until(EC.element_to_be_clickable(PASSWORD_SUBMIT)).click()
+    _click(driver, wait.until(EC.element_to_be_clickable(PASSWORD_SUBMIT)))
 
 
 def _enter_otp(driver, wait):
@@ -141,9 +196,9 @@ def _enter_otp(driver, wait):
         for field, digit in zip(inputs, code, strict=True):
             field.send_keys(digit)
     else:
-        inputs[0].click()
+        _click(driver, inputs[0])
         inputs[0].send_keys(code)
-    wait.until(EC.element_to_be_clickable(OTP_SUBMIT)).click()
+    _click(driver, wait.until(EC.element_to_be_clickable(OTP_SUBMIT)))
 
 
 def _wait_until_logged_in(driver, wait):
@@ -200,7 +255,7 @@ def authenticate(headless: bool = False, interactive: bool = True):
         # emailed a one-time code ---
         step = _wait_for_next_step(driver, wait)
         if step == "use_password":
-            wait.until(EC.element_to_be_clickable(USE_PASSWORD_BUTTON)).click()
+            _click(driver, wait.until(EC.element_to_be_clickable(USE_PASSWORD_BUTTON)))
             step = "password"
 
         # --- Step 3: enter password or one-time code ---
