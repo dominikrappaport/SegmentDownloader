@@ -1,14 +1,15 @@
 name: Strava end-to-end test
 
-# Logs in to the real Strava website with a browser and downloads the leaderboard
-# of a segment (e2e/test_strava_live.py). Runs once a month and on demand, separate
-# from the normal CI, because Strava's bot protection can make it fail now and
-# then without any bug in the code.
+# Downloads the leaderboard of a segment from the real Strava website with a
+# browser and checks the CSV file (e2e/test_strava_live.py). Runs once a month
+# and on demand, separate from the normal CI.
 #
-# Needs these settings in the environment STRAVA (Settings > Environments >
-# STRAVA):
-#   Secret STRAVA_USERNAME          email address of the Strava account
-#   Secret STRAVA_PASSWORD          password of the Strava account
+# It uses saved session cookies instead of logging in: from GitHub's servers,
+# Strava's reCAPTCHA rejects the login. Needs these settings in the environment
+# STRAVA (Settings > Environments > STRAVA):
+#   Secret STRAVA_COOKIES           the cookie file written by
+#                                   segment_downloader_authenticate, base64-encoded
+#                                   (renew it when the test reports expired cookies)
 #   Variable STRAVA_TEST_SEGMENT_ID segment to download (choose one with few efforts)
 
 on:
@@ -39,9 +40,8 @@ jobs:
         run: |
           firefox --version
           geckodriver --version | head -n 1
-      - name: Login and download a segment
+      - name: Download a segment
         env:
-          STRAVA_USERNAME: ${{ secrets.STRAVA_USERNAME }}
-          STRAVA_PASSWORD: ${{ secrets.STRAVA_PASSWORD }}
+          STRAVA_COOKIES: ${{ secrets.STRAVA_COOKIES }}
           STRAVA_TEST_SEGMENT_ID: ${{ vars.STRAVA_TEST_SEGMENT_ID }}
         run: uv run pytest e2e -v

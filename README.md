@@ -277,20 +277,25 @@ uv run ruff format .       # format
 
 ## End-to-end test
 
-`e2e/test_strava_live.py` logs in to the real Strava website, downloads the leaderboard of a segment and
-checks the CSV file. It isn't part of the normal test run. The workflow `.github/workflows/e2e.yml` runs it
-on the first day of every month and on demand (Actions > Strava end-to-end test > Run workflow). It needs these
-settings in the environment `STRAVA` (Settings > Environments > STRAVA):
+`e2e/test_strava_live.py` downloads the leaderboard of a segment from the real Strava website and checks the
+CSV file. It isn't part of the normal test run. The workflow `.github/workflows/e2e.yml` runs it on the first
+day of every month and on demand (Actions > Strava end-to-end test > Run workflow).
 
-- Secret `STRAVA_USERNAME`: the email address of the Strava account
-- Secret `STRAVA_PASSWORD`: its password
+The workflow doesn't log in: from GitHub's servers, Strava's reCAPTCHA rejects the login. It uses the session
+cookies of a local login instead. It needs these settings in the environment `STRAVA`
+(Settings > Environments > STRAVA):
+
+- Secret `STRAVA_COOKIES`: the cookie file, base64-encoded. Create it after a local
+  `segment_downloader_authenticate`, e.g. with the GitHub CLI:
+  `base64 < ~/.segment_downloader_cookies.pkl | gh secret set STRAVA_COOKIES --env STRAVA`
 - Variable `STRAVA_TEST_SEGMENT_ID`: the segment to download. Choose one with few efforts, because the test
   downloads the whole leaderboard.
 
-Strava's bot protection may ask for a one-time code or show a captcha for logins from GitHub's servers. The
-test then fails with a message starting with `LOGIN NEEDS A PERSON`, which doesn't mean the code is broken.
+When the cookies have expired, the test fails with a message starting with `COOKIES EXPIRED`; log in locally
+again and update the secret.
 
-To run it locally (it uses a temporary home directory and leaves your cookie file alone):
+To run it locally (it uses a temporary home directory and leaves your cookie file alone), give either the
+credentials or the cookies:
 
 ```bash
 STRAVA_USERNAME=... STRAVA_PASSWORD=... STRAVA_TEST_SEGMENT_ID=... uv run pytest e2e
