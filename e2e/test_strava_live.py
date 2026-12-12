@@ -1,10 +1,14 @@
 """End-to-end test against the real Strava website.
 
-Logs in with the credentials from STRAVA_USERNAME and STRAVA_PASSWORD, downloads
-the leaderboard of the segment STRAVA_TEST_SEGMENT_ID and checks the CSV file.
+Downloads the leaderboard of the segment STRAVA_TEST_SEGMENT_ID with the session
+cookies from STRAVA_COOKIES (the cookie file written by
+segment_downloader_authenticate, base64-encoded) and checks the CSV file.
+Without STRAVA_COOKIES, it logs in with STRAVA_USERNAME and STRAVA_PASSWORD
+first. From GitHub's servers, Strava's reCAPTCHA rejects that login, so the
+workflow e2e.yml uses the cookies and runs this test once a month.
 
 It isn't part of the normal test run because it needs Firefox, network access and
-a Strava account. The workflow e2e.yml runs it once a month. To run it locally:
+a Strava account. To run it locally:
 
     STRAVA_USERNAME=... STRAVA_PASSWORD=... STRAVA_TEST_SEGMENT_ID=... uv run pytest e2e
 
@@ -12,6 +16,8 @@ The test uses a temporary home directory, so it doesn't touch your cookie file.
 Choose a segment with few efforts: the test downloads the whole leaderboard.
 """
 
+import base64
+import binascii
 import csv
 import logging
 import os
@@ -27,15 +33,23 @@ from segment_downloader.authenticate import (
 from segment_downloader.constants import cookies_path
 from segment_downloader.downloader import FIELD_NAMES
 
-REQUIRED_VARIABLES = ("STRAVA_USERNAME", "STRAVA_PASSWORD", "STRAVA_TEST_SEGMENT_ID")
-
 
 @pytest.fixture
 def segment_id() -> str:
-    missing = [name for name in REQUIRED_VARIABLES if not os.getenv(name)]
+    missing = []
+    if not os.getenv("STRAVA_TEST_SEGMENT_ID"):
+        missing.append("STRAVA_TEST_SEGMENT_ID")
+    if not os.getenv("STRAVA_COOKIES"):
+        missing += [
+            n for n in ("STRAVA_USERNAME", "STRAVA_PASSWORD") if not os.getenv(n)
+        ]
     if missing:
         pytest.fail(
-            "Missing environment variable(s): " + ", ".join(missing), pytrace=False
+            "Missing environment variable(s): "
+            + ", ".join(missing)
+            + " (STRAVA_USERNAME and STRAVA_PASSWORD aren't needed with "
+            "STRAVA_COOKIES)",
+            pytrace=False,
         )
     value = os.environ["STRAVA_TEST_SEGMENT_ID"].strip()
     if not value.isdigit():
@@ -55,12 +69,19 @@ def isolated(tmp_path, monkeypatch):
     return tmp_path
 
 
-def test_login_and_download(segment_id, isolated, capsys, caplog):
-    # Shown if the test fails: which way the cookie banner was answered and the
-    # state of the login page
-    caplog.set_level(logging.DEBUG, logger="segment_downloader")
+def install_cookies(encoded: str) -> None:
+    """Write the base64-encoded cookie file where the downloader looks for it."""
+    try:
+        data = base64.b64decode("".join(encoded.split()), validate=True)
+    except (binascii.Error, ValueError):
+        pytest.fail("STRAVA_COOKIES isn't valid base64", pytrace=False)
+    fd = os.open(cookies_path(), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(fd, "wb") as file:
+        file.write(data)
 
-    # --- Login ---
+
+def login() -> None:
+    """Log in with STRAVA_USERNAME and STRAVA_PASSWORD."""
     try:
         authenticate(headless=True, interactive=False)
     except InteractionRequiredError as exc:
@@ -74,19 +95,38 @@ def test_login_and_download(segment_id, isolated, capsys, caplog):
 
     assert cookies_path().is_file(), "The login didn't save a cookie file"
 
+
+def test_download(segment_id, isolated, capsys, caplog):
+    # Shown if the test fails, e.g. which way the cookie banner was answered and
+    # the state of the login page
+    caplog.set_level(logging.DEBUG, logger="segment_downloader")
+
+    # --- Session cookies ---
+    if os.getenv("STRAVA_COOKIES"):
+        install_cookies(os.environ["STRAVA_COOKIES"])
+    else:
+        login()
+
     # --- Download ---
     try:
         cli.main([segment_id, "--headless"])
     except SystemExit as exc:
         if exc.code not in (0, None):
+            output = capsys.readouterr().err
+            if "don't log in to Strava" in output or "no longer accepts" in output:
+                pytest.fail(
+                    "COOKIES EXPIRED: Strava no longer accepts the session. Run "
+                    "segment_downloader_authenticate locally and update the "
+                    f"secret STRAVA_COOKIES. Output:\n{output}",
+                    pytrace=False,
+                )
             reason = (
                 "Strava blocked access (rate limit or bot protection)"
                 if exc.code == cli.EXIT_BLOCKED
                 else "the download failed"
             )
             pytest.fail(
-                f"DOWNLOAD FAILED: {reason}, exit code {exc.code}. "
-                f"Output:\n{capsys.readouterr().err}",
+                f"DOWNLOAD FAILED: {reason}, exit code {exc.code}. Output:\n{output}",
                 pytrace=False,
             )
 
