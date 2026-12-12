@@ -136,7 +136,10 @@ export STRAVA_PASSWORD="your_password"
 segment_downloader_authenticate
 ```
 
-The script saves the cookies in a file `cookies.pkl`. As of today, the filename is hardcoded.
+The script saves the cookies in the hidden file `.segment_downloader_cookies.pkl` in your home directory
+(e.g. `~/.segment_downloader_cookies.pkl`), readable only by you, so you can run `segment_downloader` from any
+directory. A `cookies.pkl` in the current directory, written by versions up to 0.3.0, is still used if the
+file in the home directory doesn't exist; run `segment_downloader_authenticate` once to move to the new location.
 
 Then you can run the main script passing the segment ID as a command line parameter:
 

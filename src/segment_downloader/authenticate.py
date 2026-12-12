@@ -12,7 +12,7 @@ from selenium.webdriver.common.by import By
 from selenium.webdriver.support import expected_conditions as EC
 from selenium.webdriver.support.ui import WebDriverWait
 
-from .constants import FILENAME_COOKIES
+from .constants import cookies_path
 
 LOGIN_URL = "https://www.strava.com/login"
 TIMEOUT = 20
@@ -163,8 +163,12 @@ def authenticate():
         _wait_until_logged_in(driver, wait)
 
         # --- Step 4: Save Cookies ---
-        with open(FILENAME_COOKIES, "wb") as file:
+        path = cookies_path()
+        # Only the user may read the cookies: they log in to the Strava account
+        fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        with os.fdopen(fd, "wb") as file:
             pickle.dump(driver.get_cookies(), file)
+        path.chmod(0o600)  # also if the file existed before
     finally:
         driver.quit()
 
@@ -173,7 +177,7 @@ def main():
     """Main function for CLI entry point."""
     try:
         authenticate()
-        print(f"Authentication successful! Cookies saved to {FILENAME_COOKIES}")
+        print(f"Authentication successful! Cookies saved to {cookies_path()}")
     except ValueError as exc:
         print(f"Error: {exc}")
         exit(1)

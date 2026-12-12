@@ -240,7 +240,7 @@ class FakeFirefox:
 def test_cookie_login_check(monkeypatch, logged_in):
     monkeypatch.setattr(downloader.webdriver, "Firefox", FakeFirefox)
     monkeypatch.setattr(FakeFirefox, "logged_in", logged_in)
-    with open(downloader.FILENAME_COOKIES, "wb") as file:
+    with open(downloader.cookies_path(), "wb") as file:
         pickle.dump([{"name": "session", "value": "x"}], file)
 
     if logged_in:

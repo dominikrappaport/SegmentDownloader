@@ -7,8 +7,13 @@ from .fake_driver import FakeDriver, make_athletes
 
 @pytest.fixture(autouse=True)
 def in_tmp_path(tmp_path, monkeypatch):
-    """Run every test in its own directory (state, cookie and CSV files)."""
+    """Run every test in its own directory (state, cookie and CSV files), with
+    its own home directory (cookie file)."""
     monkeypatch.chdir(tmp_path)
+    home = tmp_path / "home"
+    home.mkdir()
+    monkeypatch.setenv("HOME", str(home))
+    monkeypatch.setenv("USERPROFILE", str(home))
 
 
 @pytest.fixture

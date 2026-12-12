@@ -30,11 +30,12 @@ from .constants import (
     CATEGORIES_AGE,
     CATEGORIES_SEX,
     CATEGORIES_WEIGHT,
-    FILENAME_COOKIES,
     FILENAME_STATE,
     FILENAME_STATE_LEGACY,
     GENDER_FILTER_VALUES,
     WEIGHT_CLASS_FILTER_VALUES,
+    cookies_path,
+    find_cookies_file,
 )
 from .exceptions import (
     AccessBlockedException,
@@ -536,13 +537,20 @@ class SegmentDownloader:
         cookies can't be loaded or they don't log in to Strava (any more)"""
         driver: Optional[webdriver.Firefox] = None
         try:
+            # Look for the cookies before starting the browser
+            cookies_file = find_cookies_file()
+            if cookies_file is None:
+                raise FileNotFoundError(
+                    f"no cookie file at {cookies_path()}, please run "
+                    "segment_downloader_authenticate first"
+                )
             options = FirefoxOptions()
             if headless:
                 options.add_argument("-headless")
             driver = webdriver.Firefox(options=options)
             driver.get("https://www.strava.com")
 
-            with open(FILENAME_COOKIES, "rb") as file:
+            with open(cookies_file, "rb") as file:
                 cookies = pickle.load(file)
                 for cookie in cookies:
                     cookie["secure"] = True
@@ -552,7 +560,7 @@ class SegmentDownloader:
             if urlsplit(driver.current_url).path.startswith("/login"):
                 driver.quit()
                 raise SegmentDownloaderException(
-                    f"The cookies in {FILENAME_COOKIES} don't log in to Strava (any "
+                    f"The cookies in {cookies_file} don't log in to Strava (any "
                     "more). Please run segment_downloader_authenticate again."
                 )
 
