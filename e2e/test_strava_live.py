@@ -4,7 +4,7 @@ Logs in with the credentials from STRAVA_USERNAME and STRAVA_PASSWORD, downloads
 the leaderboard of the segment STRAVA_TEST_SEGMENT_ID and checks the CSV file.
 
 It isn't part of the normal test run because it needs Firefox, network access and
-a Strava account. The workflow e2e.yml runs it once a week. To run it locally:
+a Strava account. The workflow e2e.yml runs it once a month. To run it locally:
 
     STRAVA_USERNAME=... STRAVA_PASSWORD=... STRAVA_TEST_SEGMENT_ID=... uv run pytest e2e
 

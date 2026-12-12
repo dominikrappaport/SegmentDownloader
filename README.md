@@ -279,8 +279,8 @@ uv run ruff format .       # format
 
 `e2e/test_strava_live.py` logs in to the real Strava website, downloads the leaderboard of a segment and
 checks the CSV file. It isn't part of the normal test run. The workflow `.github/workflows/e2e.yml` runs it
-every Monday and on demand (Actions > Strava end-to-end test > Run workflow). It needs these settings in the
-repository under Settings > Secrets and variables > Actions:
+on the first day of every month and on demand (Actions > Strava end-to-end test > Run workflow). It needs these
+settings in the environment `STRAVA` (Settings > Environments > STRAVA):
 
 - Secret `STRAVA_USERNAME`: the email address of the Strava account
 - Secret `STRAVA_PASSWORD`: its password

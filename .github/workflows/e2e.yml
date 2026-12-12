@@ -1,19 +1,19 @@
 name: Strava end-to-end test
 
 # Logs in to the real Strava website with a browser and downloads the leaderboard
-# of a segment (e2e/test_strava_live.py). Runs once a week and on demand, separate
+# of a segment (e2e/test_strava_live.py). Runs once a month and on demand, separate
 # from the normal CI, because Strava's bot protection can make it fail now and
 # then without any bug in the code.
 #
-# Needs these settings in the repository (Settings > Secrets and variables >
-# Actions):
+# Needs these settings in the environment STRAVA (Settings > Environments >
+# STRAVA):
 #   Secret STRAVA_USERNAME          email address of the Strava account
 #   Secret STRAVA_PASSWORD          password of the Strava account
 #   Variable STRAVA_TEST_SEGMENT_ID segment to download (choose one with few efforts)
 
 on:
   schedule:
-    - cron: "0 5 * * 1" # Mondays 05:00 UTC
+    - cron: "0 5 1 * *" # 1st of every month, 05:00 UTC
   workflow_dispatch:
 
 permissions:
@@ -28,6 +28,7 @@ jobs:
     # Forks have neither the secrets nor a reason to log in to this Strava account
     if: github.repository == 'dominikrappaport/SegmentDownloader'
     runs-on: ubuntu-latest
+    environment: STRAVA
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@v4
