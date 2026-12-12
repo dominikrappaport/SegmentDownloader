@@ -3,12 +3,14 @@
 Written by Dominik Rappaport, dominik@rappaport.at, 2024
 """
 
+import argparse
 import os
 import pickle
 
 from selenium import webdriver
 from selenium.common.exceptions import TimeoutException
 from selenium.webdriver.common.by import By
+from selenium.webdriver.firefox.options import Options as FirefoxOptions
 from selenium.webdriver.support import expected_conditions as EC
 from selenium.webdriver.support.ui import WebDriverWait
 
@@ -42,10 +44,31 @@ ALERT = (
     By.CSS_SELECTOR,
     f'{DESKTOP_PANEL} :is([class^="Alert_alert__"], [class*=" Alert_alert__"])',
 )
+# Frames of a captcha a person has to solve. The login page always contains an
+# invisible reCAPTCHA (an "anchor" frame with size=invisible) that scores the
+# visitor in the background; when it suspects a bot, it opens a challenge in a
+# "bframe" frame. The other selectors cover a visible reCAPTCHA checkbox and
+# Cloudflare's and Arkose Labs' challenges, in case Strava switches services.
+CAPTCHA_FRAME = (
+    By.CSS_SELECTOR,
+    'iframe[src*="recaptcha"][src*="bframe"], '
+    'iframe[src*="recaptcha"][src*="anchor"]:not([src*="size=invisible"]), '
+    'iframe[src*="challenges.cloudflare.com"], iframe[src*="arkoselabs"]',
+)
 
 
 class AuthenticationError(Exception):
     """Raised when the login on Strava.com could not be completed."""
+
+
+class InteractionRequiredError(AuthenticationError):
+    """Raised in non-interactive mode when Strava wants something only a person
+    can provide: a one-time code sent by email or solving a captcha."""
+
+
+def _captcha_shown(driver) -> bool:
+    """Return whether the page shows a captcha."""
+    return any(frame.is_displayed() for frame in driver.find_elements(*CAPTCHA_FRAME))
 
 
 def _alert_text(driver) -> str:
@@ -62,7 +85,15 @@ def _fail(driver, message: str):
 
 
 def _enter_email(driver, wait, email: str):
-    email_input = wait.until(EC.element_to_be_clickable(EMAIL_INPUT))
+    try:
+        email_input = wait.until(EC.element_to_be_clickable(EMAIL_INPUT))
+    except TimeoutException:
+        if _captcha_shown(driver):
+            raise InteractionRequiredError(
+                "Strava shows a captcha instead of the login form (bot "
+                "protection). It can't be solved in an automated run."
+            ) from None
+        _fail(driver, f"The login page {LOGIN_URL} shows no email field.")
     email_input.click()
     email_input.send_keys(email)
     # The button stays disabled until the page's JavaScript has loaded and the
@@ -74,6 +105,8 @@ def _wait_for_next_step(driver, wait) -> str:
     """Wait for the screen after the email step and return which one it is."""
 
     def detect(drv):
+        if _captcha_shown(drv):
+            return "captcha"
         if drv.find_elements(*PASSWORD_INPUT):
             return "password"
         if drv.find_elements(*USE_PASSWORD_BUTTON):
@@ -117,6 +150,11 @@ def _wait_until_logged_in(driver, wait):
     try:
         wait.until(lambda drv: not drv.current_url.startswith(LOGIN_URL))
     except TimeoutException:
+        if _captcha_shown(driver):
+            raise InteractionRequiredError(
+                "Strava shows a captcha after entering the password (bot "
+                "protection). It can't be solved in an automated run."
+            ) from None
         _fail(
             driver,
             "Login did not complete (wrong credentials, or Strava's bot "
@@ -124,8 +162,18 @@ def _wait_until_logged_in(driver, wait):
         )
 
 
-def authenticate():
-    """Login to Strava and save the authentication cookies to a file, so we can reuse it later."""
+def authenticate(headless: bool = False, interactive: bool = True):
+    """Login to Strava and save the authentication cookies to a file, so we can reuse it later.
+
+    :param headless: Run Firefox without a visible window
+    :param interactive: Ask for a one-time code on the console if Strava sends
+    one. If False (e.g. in automated tests), raise InteractionRequiredError
+    instead, as for a captcha.
+
+    :exception ValueError: If the credentials are missing
+    :exception InteractionRequiredError: If Strava asks for a one-time code
+    (non-interactive mode) or shows a captcha
+    :exception AuthenticationError: If the login fails for another reason"""
     strava_username = os.getenv("STRAVA_USERNAME")
     strava_password = os.getenv("STRAVA_PASSWORD")
 
@@ -135,7 +183,10 @@ def authenticate():
         )
 
     # Initialize Firefox browser with Selenium
-    driver = webdriver.Firefox()
+    options = FirefoxOptions()
+    if headless:
+        options.add_argument("-headless")
+    driver = webdriver.Firefox(options=options)
     wait = WebDriverWait(driver, TIMEOUT)
 
     try:
@@ -153,9 +204,20 @@ def authenticate():
             step = "password"
 
         # --- Step 3: enter password or one-time code ---
+        if step == "captcha":
+            raise InteractionRequiredError(
+                "Strava shows a captcha after entering the email address (bot "
+                "protection). It can't be solved in an automated run."
+            )
         if step == "password":
             _enter_password(driver, wait, strava_password)
         elif step == "otp":
+            if not interactive:
+                raise InteractionRequiredError(
+                    "Strava sent a one-time code by email instead of asking for "
+                    "the password (e.g. because the login comes from an unknown "
+                    "location). It can't be entered in an automated run."
+                )
             _enter_otp(driver, wait)
         else:
             _fail(driver, "Strava rejected the email address.")
@@ -173,10 +235,21 @@ def authenticate():
         driver.quit()
 
 
-def main():
+def main(argv=None):
     """Main function for CLI entry point."""
+    parser = argparse.ArgumentParser(
+        description="Login to Strava and save the session cookies for "
+        "segment_downloader. Reads the credentials from the environment variables "
+        "STRAVA_USERNAME and STRAVA_PASSWORD."
+    )
+    parser.add_argument(
+        "--headless",
+        action="store_true",
+        help="Run Firefox without a visible window.",
+    )
+    args = parser.parse_args(argv)
     try:
-        authenticate()
+        authenticate(headless=args.headless)
         print(f"Authentication successful! Cookies saved to {cookies_path()}")
     except ValueError as exc:
         print(f"Error: {exc}")

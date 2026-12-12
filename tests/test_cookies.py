@@ -169,6 +169,13 @@ def test_expired_cookies_name_the_loaded_file(firefox, monkeypatch, legacy):
 class FakeLoginFirefox:
     """Stands in for webdriver.Firefox when testing where the cookies are saved."""
 
+    instances = []
+
+    def __init__(self, options=None):
+        self.options = options
+        self.quit_called = False
+        FakeLoginFirefox.instances.append(self)
+
     def get(self, url):
         pass
 
@@ -176,7 +183,7 @@ class FakeLoginFirefox:
         return COOKIES
 
     def quit(self):
-        pass
+        self.quit_called = True
 
 
 @pytest.fixture
@@ -184,6 +191,7 @@ def login(monkeypatch):
     """Let authenticate() log in without a browser."""
     monkeypatch.setenv("STRAVA_USERNAME", "user")
     monkeypatch.setenv("STRAVA_PASSWORD", "secret")
+    FakeLoginFirefox.instances = []
     monkeypatch.setattr(authenticate.webdriver, "Firefox", FakeLoginFirefox)
     for step in ("_enter_email", "_enter_password", "_wait_until_logged_in"):
         monkeypatch.setattr(authenticate, step, lambda *args: None)
@@ -232,7 +240,7 @@ def test_authenticate_without_credentials_writes_nothing(monkeypatch):
 
 
 def test_main_prints_new_path(login, capsys):
-    authenticate.main()
+    authenticate.main([])
     assert str(cookies_path()) in capsys.readouterr().out
 
 
@@ -242,3 +250,46 @@ def test_saved_cookies_are_loaded(login, monkeypatch):
     monkeypatch.setattr(downloader.webdriver, "Firefox", FakeFirefox)
     driver = downloader.SegmentDownloader._create_driver()
     assert driver.cookies == [{**COOKIES[0], "secure": True}]
+
+
+# --- Automated logins (headless, no console) ---
+
+
+def test_authenticate_shows_browser_by_default(login):
+    authenticate.authenticate()
+    assert "-headless" not in FakeLoginFirefox.instances[0].options.arguments
+
+
+def test_authenticate_headless(login):
+    authenticate.authenticate(headless=True)
+    assert "-headless" in FakeLoginFirefox.instances[0].options.arguments
+
+
+def test_main_headless(login):
+    authenticate.main(["--headless"])
+    assert "-headless" in FakeLoginFirefox.instances[0].options.arguments
+
+
+def test_non_interactive_login_refuses_one_time_code(login, monkeypatch):
+    monkeypatch.setattr(authenticate, "_wait_for_next_step", lambda *args: "otp")
+    monkeypatch.setattr(
+        "builtins.input", lambda *args: pytest.fail("must not ask for input")
+    )
+    with pytest.raises(authenticate.InteractionRequiredError, match="one-time code"):
+        authenticate.authenticate(interactive=False)
+    assert FakeLoginFirefox.instances[0].quit_called
+    assert find_cookies_file() is None
+
+
+def test_captcha_stops_login(login, monkeypatch):
+    monkeypatch.setattr(authenticate, "_wait_for_next_step", lambda *args: "captcha")
+    with pytest.raises(authenticate.InteractionRequiredError, match="captcha"):
+        authenticate.authenticate()
+    assert FakeLoginFirefox.instances[0].quit_called
+    assert find_cookies_file() is None
+
+
+def test_interaction_required_is_an_authentication_error():
+    assert issubclass(
+        authenticate.InteractionRequiredError, authenticate.AuthenticationError
+    )

@@ -164,6 +164,10 @@ again in that case.
 If your Strava account uses one-time codes instead of a password, `segment_downloader_authenticate` asks
 for the code Strava sent to your email address.
 
+`segment_downloader_authenticate --headless` logs in without a visible Firefox window. This works as long
+as Strava asks for the password; if it sends a one-time code or shows a captcha, you have to enter or solve
+it in the browser window.
+
 You can interrupt the script at any time using Ctrl+C as described above the paragraph
 [Challenges that come with screen scraping](#challenges-that-come-with-screen-scraping). 
 If you want to continue where you left off, you can use the `--resume` switch:
@@ -269,6 +273,27 @@ uv sync                    # install the package with the development tools
 uv run pytest              # run the tests (they use a simulated browser, no Strava account needed)
 uv run ruff check .        # lint
 uv run ruff format .       # format
+```
+
+## End-to-end test
+
+`e2e/test_strava_live.py` logs in to the real Strava website, downloads the leaderboard of a segment and
+checks the CSV file. It isn't part of the normal test run. The workflow `.github/workflows/e2e.yml` runs it
+every Monday and on demand (Actions > Strava end-to-end test > Run workflow). It needs these settings in the
+repository under Settings > Secrets and variables > Actions:
+
+- Secret `STRAVA_USERNAME`: the email address of the Strava account
+- Secret `STRAVA_PASSWORD`: its password
+- Variable `STRAVA_TEST_SEGMENT_ID`: the segment to download. Choose one with few efforts, because the test
+  downloads the whole leaderboard.
+
+Strava's bot protection may ask for a one-time code or show a captcha for logins from GitHub's servers. The
+test then fails with a message starting with `LOGIN NEEDS A PERSON`, which doesn't mean the code is broken.
+
+To run it locally (it uses a temporary home directory and leaves your cookie file alone):
+
+```bash
+STRAVA_USERNAME=... STRAVA_PASSWORD=... STRAVA_TEST_SEGMENT_ID=... uv run pytest e2e
 ```
 
 ## Releasing

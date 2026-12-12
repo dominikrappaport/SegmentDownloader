@@ -1,0 +1,105 @@
+"""End-to-end test against the real Strava website.
+
+Logs in with the credentials from STRAVA_USERNAME and STRAVA_PASSWORD, downloads
+the leaderboard of the segment STRAVA_TEST_SEGMENT_ID and checks the CSV file.
+
+It isn't part of the normal test run because it needs Firefox, network access and
+a Strava account. The workflow e2e.yml runs it once a week. To run it locally:
+
+    STRAVA_USERNAME=... STRAVA_PASSWORD=... STRAVA_TEST_SEGMENT_ID=... uv run pytest e2e
+
+The test uses a temporary home directory, so it doesn't touch your cookie file.
+Choose a segment with few efforts: the test downloads the whole leaderboard.
+"""
+
+import csv
+import os
+
+import pytest
+
+from segment_downloader import cli
+from segment_downloader.authenticate import (
+    AuthenticationError,
+    InteractionRequiredError,
+    authenticate,
+)
+from segment_downloader.constants import cookies_path
+from segment_downloader.downloader import FIELD_NAMES
+
+REQUIRED_VARIABLES = ("STRAVA_USERNAME", "STRAVA_PASSWORD", "STRAVA_TEST_SEGMENT_ID")
+
+
+@pytest.fixture
+def segment_id() -> str:
+    missing = [name for name in REQUIRED_VARIABLES if not os.getenv(name)]
+    if missing:
+        pytest.fail(
+            "Missing environment variable(s): " + ", ".join(missing), pytrace=False
+        )
+    value = os.environ["STRAVA_TEST_SEGMENT_ID"].strip()
+    if not value.isdigit():
+        pytest.fail(
+            f"STRAVA_TEST_SEGMENT_ID must be a number, not {value!r}", pytrace=False
+        )
+    return value
+
+
+@pytest.fixture
+def isolated(tmp_path, monkeypatch):
+    """Run in an empty directory with an empty home directory (for the cookies)."""
+    home = tmp_path / "home"
+    home.mkdir()
+    monkeypatch.setenv("HOME", str(home))
+    monkeypatch.chdir(tmp_path)
+    return tmp_path
+
+
+def test_login_and_download(segment_id, isolated, capsys):
+    # --- Login ---
+    try:
+        authenticate(headless=True, interactive=False)
+    except InteractionRequiredError as exc:
+        pytest.fail(
+            f"LOGIN NEEDS A PERSON: {exc} This is Strava's bot protection, not "
+            "necessarily a bug. Run the workflow again later.",
+            pytrace=False,
+        )
+    except AuthenticationError as exc:
+        pytest.fail(f"LOGIN FAILED: {exc}", pytrace=False)
+
+    assert cookies_path().is_file(), "The login didn't save a cookie file"
+
+    # --- Download ---
+    try:
+        cli.main([segment_id, "--headless"])
+    except SystemExit as exc:
+        if exc.code not in (0, None):
+            reason = (
+                "Strava blocked access (rate limit or bot protection)"
+                if exc.code == cli.EXIT_BLOCKED
+                else "the download failed"
+            )
+            pytest.fail(
+                f"DOWNLOAD FAILED: {reason}, exit code {exc.code}. "
+                f"Output:\n{capsys.readouterr().err}",
+                pytrace=False,
+            )
+
+    # --- Check the CSV file ---
+    csv_file = isolated / f"leaderboard_{segment_id}.csv"
+    assert csv_file.is_file(), f"{csv_file.name} wasn't written"
+    with open(csv_file, encoding="utf-8", newline="") as file:
+        reader = csv.DictReader(file)
+        assert reader.fieldnames == FIELD_NAMES
+        rows = list(reader)
+
+    assert rows, "The leaderboard is empty"
+    assert [row["Position"] for row in rows] == [
+        str(i) for i in range(1, len(rows) + 1)
+    ]
+    for row in rows:
+        assert row["Rank"], f"Missing rank: {row}"
+        assert row["Time"], f"Missing time: {row}"
+        assert row["Name"], f"Missing name in row {row['Position']}"
+    # The category leaderboards were read and joined with the overall one
+    assert any(row["Sex"] for row in rows), "No entry has a category"
