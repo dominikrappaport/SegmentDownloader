@@ -4,6 +4,7 @@ Written by Dominik Rappaport, dominik@rappaport.at, 2024
 """
 
 import argparse
+import logging
 import os
 import pickle
 
@@ -19,6 +20,8 @@ from selenium.webdriver.support import expected_conditions as EC
 from selenium.webdriver.support.ui import WebDriverWait
 
 from .constants import cookies_path
+
+logger = logging.getLogger(__name__)
 
 LOGIN_URL = "https://www.strava.com/login"
 TIMEOUT = 20
@@ -86,6 +89,30 @@ for (const id of ["CybotCookiebotDialog", "CybotCookiebotDialogBodyUnderlay"]) {
 }
 """
 
+# JavaScript describing the state of the login page for debugging a failed login,
+# without personal data: whether reCAPTCHA and the consent banner loaded, what
+# was consented to and whether the browser reports being automated.
+LOGIN_DIAGNOSTICS_SCRIPT = """
+const cookiebot = window.Cookiebot;
+const recaptcha = window.grecaptcha;
+return JSON.stringify({
+    url: location.origin + location.pathname,
+    title: document.title,
+    webdriver: navigator.webdriver,
+    recaptchaLoaded: Boolean(recaptcha),
+    recaptchaEnterprise: Boolean(recaptcha && recaptcha.enterprise),
+    recaptchaFrames: document.querySelectorAll('iframe[src*="recaptcha"]').length,
+    cookiebotLoaded: Boolean(cookiebot),
+    cookiebotConsent: cookiebot && cookiebot.consent ? {
+        necessary: cookiebot.consent.necessary,
+        preferences: cookiebot.consent.preferences,
+        statistics: cookiebot.consent.statistics,
+        marketing: cookiebot.consent.marketing,
+    } : null,
+    cookieDialogShown: Boolean(document.getElementById("CybotCookiebotDialog")),
+});
+"""
+
 
 class AuthenticationError(Exception):
     """Raised when the login on Strava.com could not be completed."""
@@ -110,9 +137,11 @@ def _dismiss_cookie_banner(driver) -> None:
             WebDriverWait(driver, COOKIE_BANNER_TIMEOUT).until(
                 EC.invisibility_of_element_located(COOKIE_DIALOG)
             )
+            logger.debug("Declined the optional cookies in the cookie banner.")
             return
         except (WebDriverException, TimeoutException):
             pass
+    logger.debug("No usable decline button: removing the cookie banner.")
     driver.execute_script(DISMISS_COOKIE_BANNER_SCRIPT)
 
 
@@ -132,7 +161,20 @@ def _alert_text(driver) -> str:
     return " ".join(texts)
 
 
+def _log_diagnostics(driver) -> None:
+    """Log the state of the login page (debug level) to find out why it failed."""
+    if not logger.isEnabledFor(logging.DEBUG):
+        return
+    try:
+        logger.debug(
+            "Login page state: %s", driver.execute_script(LOGIN_DIAGNOSTICS_SCRIPT)
+        )
+    except WebDriverException as exc:
+        logger.debug("Can't read the login page state (%s).", exc.msg)
+
+
 def _fail(driver, message: str):
+    _log_diagnostics(driver)
     alert = _alert_text(driver)
     if alert:
         message = f"{message} Strava says: {alert}"

@@ -13,6 +13,7 @@ Choose a segment with few efforts: the test downloads the whole leaderboard.
 """
 
 import csv
+import logging
 import os
 
 import pytest
@@ -54,7 +55,11 @@ def isolated(tmp_path, monkeypatch):
     return tmp_path
 
 
-def test_login_and_download(segment_id, isolated, capsys):
+def test_login_and_download(segment_id, isolated, capsys, caplog):
+    # Shown if the test fails: which way the cookie banner was answered and the
+    # state of the login page
+    caplog.set_level(logging.DEBUG, logger="segment_downloader")
+
     # --- Login ---
     try:
         authenticate(headless=True, interactive=False)
