@@ -248,7 +248,7 @@ To work around Strava's rate limit, we recommend the following strategy:
    waits until access is possible again. The pages downloaded so far are kept in the state file, so you can continue later
    with `--resume`. See [When Strava blocks access](#when-strava-blocks-access).
 2. You can use Ctrl+C and then the `--resume` option to interrupt and resume the download. Then, possibly interrupt again and resume again etc.
-3. This can be automated with a tool like `gtimeout`. The following example illustrates how to download a large segment in junks of 10 minutes.
+3. This can be automated with a tool like `gtimeout`. The following example illustrates how to download a large segment in chunks of 10 minutes.
 
 ```bash
 # First download
