@@ -4,22 +4,36 @@ Written by Dominik Rappaport, dominik@rappaport.at, 2024
 """
 
 import argparse
+import getpass
 import logging
 import os
-import pickle
+import sys
+from typing import NoReturn
 
-from selenium import webdriver
 from selenium.common.exceptions import (
     ElementClickInterceptedException,
     TimeoutException,
     WebDriverException,
 )
 from selenium.webdriver.common.by import By
-from selenium.webdriver.firefox.options import Options as FirefoxOptions
 from selenium.webdriver.support import expected_conditions as EC
 from selenium.webdriver.support.ui import WebDriverWait
 
+from .browser import create_firefox
 from .constants import cookies_path
+from .cookies import cookies_expiry, load_cookies, save_cookies
+from .exceptions import (
+    AuthenticationError,
+    InteractionRequiredError,
+    SegmentDownloaderException,
+)
+
+__all__ = [
+    "AuthenticationError",
+    "InteractionRequiredError",
+    "authenticate",
+    "main",
+]
 
 logger = logging.getLogger(__name__)
 
@@ -114,15 +128,6 @@ return JSON.stringify({
 """
 
 
-class AuthenticationError(Exception):
-    """Raised when the login on Strava.com could not be completed."""
-
-
-class InteractionRequiredError(AuthenticationError):
-    """Raised in non-interactive mode when Strava wants something only a person
-    can provide: a one-time code sent by email or solving a captcha."""
-
-
 def _captcha_shown(driver) -> bool:
     """Return whether the page shows a captcha."""
     return any(frame.is_displayed() for frame in driver.find_elements(*CAPTCHA_FRAME))
@@ -173,7 +178,7 @@ def _log_diagnostics(driver) -> None:
         logger.debug("Can't read the login page state (%s).", exc.msg)
 
 
-def _fail(driver, message: str):
+def _fail(driver, message: str) -> NoReturn:
     _log_diagnostics(driver)
     alert = _alert_text(driver)
     if alert:
@@ -233,6 +238,8 @@ def _enter_otp(driver, wait):
         "Strava sent a one-time code to your email address. Please enter it: "
     ).strip()
     inputs = [i for i in driver.find_elements(*OTP_FORM_INPUTS) if i.is_displayed()]
+    if not inputs:
+        _fail(driver, "Strava shows no field for the one-time code.")
     if len(inputs) == len(code):
         # One input field per digit
         for field, digit in zip(inputs, code, strict=True):
@@ -259,31 +266,48 @@ def _wait_until_logged_in(driver, wait):
         )
 
 
-def authenticate(headless: bool = False, interactive: bool = True):
+def _can_prompt() -> bool:
+    """Return whether the user can be asked on the console."""
+    return sys.stdin is not None and sys.stdin.isatty()
+
+
+def _credentials(interactive: bool) -> tuple[str, str]:
+    """Return the email address and the password.
+
+    They come from the environment variables STRAVA_USERNAME and STRAVA_PASSWORD.
+    In interactive mode, the user is asked for missing ones (the password without
+    echo), so it doesn't have to end up in the shell history.
+
+    :exception ValueError: If a value is missing and can't be asked for"""
+    username = os.getenv("STRAVA_USERNAME")
+    password = os.getenv("STRAVA_PASSWORD")
+    if interactive and _can_prompt():
+        if not username:
+            username = input("Strava email address: ").strip()
+        if not password:
+            password = getpass.getpass("Strava password: ")
+    if not username or not password:
+        raise ValueError(
+            "STRAVA_USERNAME and STRAVA_PASSWORD environment variables must be set"
+        )
+    return username, password
+
+
+def authenticate(headless: bool = False, interactive: bool = True) -> None:
     """Login to Strava and save the authentication cookies to a file, so we can reuse it later.
 
     :param headless: Run Firefox without a visible window
-    :param interactive: Ask for a one-time code on the console if Strava sends
-    one. If False (e.g. in automated tests), raise InteractionRequiredError
-    instead, as for a captcha.
+    :param interactive: Ask on the console for missing credentials and for a
+    one-time code if Strava sends one. If False (e.g. in automated tests), raise
+    ValueError or InteractionRequiredError instead, as for a captcha.
 
     :exception ValueError: If the credentials are missing
     :exception InteractionRequiredError: If Strava asks for a one-time code
     (non-interactive mode) or shows a captcha
     :exception AuthenticationError: If the login fails for another reason"""
-    strava_username = os.getenv("STRAVA_USERNAME")
-    strava_password = os.getenv("STRAVA_PASSWORD")
+    strava_username, strava_password = _credentials(interactive)
 
-    if not strava_username or not strava_password:
-        raise ValueError(
-            "STRAVA_USERNAME and STRAVA_PASSWORD environment variables must be set"
-        )
-
-    # Initialize Firefox browser with Selenium
-    options = FirefoxOptions()
-    if headless:
-        options.add_argument("-headless")
-    driver = webdriver.Firefox(options=options)
+    driver = create_firefox(headless)
     wait = WebDriverWait(driver, TIMEOUT)
 
     try:
@@ -322,12 +346,7 @@ def authenticate(headless: bool = False, interactive: bool = True):
         _wait_until_logged_in(driver, wait)
 
         # --- Step 4: Save Cookies ---
-        path = cookies_path()
-        # Only the user may read the cookies: they log in to the Strava account
-        fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-        with os.fdopen(fd, "wb") as file:
-            pickle.dump(driver.get_cookies(), file)
-        path.chmod(0o600)  # also if the file existed before
+        save_cookies(driver.get_cookies())
     finally:
         driver.quit()
 
@@ -337,7 +356,7 @@ def main(argv=None):
     parser = argparse.ArgumentParser(
         description="Login to Strava and save the session cookies for "
         "segment_downloader. Reads the credentials from the environment variables "
-        "STRAVA_USERNAME and STRAVA_PASSWORD."
+        "STRAVA_USERNAME and STRAVA_PASSWORD, or asks for them."
     )
     parser.add_argument(
         "--headless",
@@ -347,13 +366,20 @@ def main(argv=None):
     args = parser.parse_args(argv)
     try:
         authenticate(headless=args.headless)
-        print(f"Authentication successful! Cookies saved to {cookies_path()}")
     except ValueError as exc:
-        print(f"Error: {exc}")
-        exit(1)
-    except Exception as exc:
-        print(f"Authentication failed: {exc}")
-        exit(1)
+        print(f"Error: {exc}", file=sys.stderr)
+        sys.exit(1)
+    except (SegmentDownloaderException, WebDriverException, OSError) as exc:
+        print(f"Authentication failed: {exc}", file=sys.stderr)
+        sys.exit(1)
+
+    print(f"Authentication successful! Cookies saved to {cookies_path()}")
+    try:
+        expiry = cookies_expiry(load_cookies())
+    except SegmentDownloaderException:
+        expiry = None
+    if expiry is not None:
+        print(f"Strava's login cookie expires on {expiry:%Y-%m-%d}.")
 
 
 if __name__ == "__main__":

@@ -7,7 +7,7 @@ gender, age group or weight class, in the format Strava uses.
 
 import json
 import math
-from typing import Any, Dict, List, Optional
+from typing import Any
 from urllib.parse import parse_qs, urlsplit
 
 from segment_downloader import downloader
@@ -28,9 +28,9 @@ def blocked_answer(
     status: int,
     body: str = "Too Many Requests",
     content_type: str = "text/plain",
-    retry_after: Optional[str] = None,
-    url: Optional[str] = None,
-) -> Dict[str, Any]:
+    retry_after: str | None = None,
+    url: str | None = None,
+) -> dict[str, Any]:
     """An answer of the leaderboard endpoint as FETCH_SCRIPT returns it."""
     answer = {
         "status": status,
@@ -46,7 +46,7 @@ def blocked_answer(
 SEGMENT_ID = "42"
 
 
-def make_athletes(count: int) -> List[Dict[str, Any]]:
+def make_athletes(count: int) -> list[dict[str, Any]]:
     """Create athletes; some have no age group or no weight group, one is hidden
     (no athlete ID) and two share a name."""
     athletes = []
@@ -72,7 +72,7 @@ def make_athletes(count: int) -> List[Dict[str, Any]]:
     return athletes
 
 
-def effort_json(athlete: Dict[str, Any], rank: int, snake_case: bool) -> Dict:
+def effort_json(athlete: dict[str, Any], rank: int, snake_case: bool) -> dict:
     effort = {
         "rank": rank,
         "avatar": None,
@@ -115,23 +115,25 @@ class FakeDriver:
     snake_case: answer with snake_case keys instead of camelCase
     available_age_groups: the age group filter values the segment page offers
     no_leaderboard: the segment page has no leaderboard (invalid segment ID)
+    weight_class_unit: the unit of the weight classes ("kg" or "lb")
     """
 
-    def __init__(self, athletes: List[Dict[str, Any]]):
+    def __init__(self, athletes: list[dict[str, Any]]):
         self.athletes = athletes
         self.current_url = "about:blank"
         self.title = ""
-        self.requests: List[str] = []
-        self.interrupt_at: Optional[int] = None
+        self.requests: list[str] = []
+        self.interrupt_at: int | None = None
         self.fail_requests: set = set()
         self.empty_requests: set = set()
         self.repeat_requests: set = set()
-        self.shift_before: Optional[int] = None
+        self.shift_before: int | None = None
         self.omit_total = False
-        self.failure: Dict[str, Any] = blocked_answer(429)
+        self.failure: dict[str, Any] = blocked_answer(429)
         self.snake_case = False
         self.available_age_groups = [v for v in AGE_GROUP_FILTER_VALUES.values()]
         self.no_leaderboard = False
+        self.weight_class_unit = "kg"
 
     def get(self, url: str) -> None:
         assert url == downloader.SEGMENT_URL.format(segment_id=SEGMENT_ID), url
@@ -141,7 +143,7 @@ class FakeDriver:
     def set_script_timeout(self, seconds: float) -> None:
         pass
 
-    def leaderboard(self, query: Dict[str, str]) -> List[Dict[str, Any]]:
+    def leaderboard(self, query: dict[str, str]) -> list[dict[str, Any]]:
         gender = {v: k for k, v in GENDER_FILTER_VALUES.items()}.get(query["gender"])
         filter_type = query.get("filter_type", "all")
         value = query.get("filter_value")
@@ -155,7 +157,7 @@ class FakeDriver:
             and (filter_type != "weight_class" or a["weight"] == weights[value])
         ]
 
-    def execute_async_script(self, script: str, url: str) -> Dict[str, Any]:
+    def execute_async_script(self, script: str, url: str) -> dict[str, Any]:
         assert script == downloader.FETCH_SCRIPT
         self.requests.append(url)
         number = len(self.requests)
@@ -201,11 +203,11 @@ class FakeDriver:
         }
 
     @property
-    def fail_at(self) -> Optional[int]:
+    def fail_at(self) -> int | None:
         return min(self.fail_requests) if self.fail_requests else None
 
     @fail_at.setter
-    def fail_at(self, number: Optional[int]) -> None:
+    def fail_at(self, number: int | None) -> None:
         self.fail_requests = {number} if number is not None else set()
 
     def execute_script(self, script: str, *args):
@@ -217,7 +219,7 @@ class FakeDriver:
                     "leaderboardFilters": {
                         "ageGroups": self.available_age_groups,
                         "weightClasses": list(WEIGHT_CLASS_FILTER_VALUES.values()),
-                        "weightClassUnit": "kg",
+                        "weightClassUnit": self.weight_class_unit,
                     }
                 }
             )

@@ -3,7 +3,8 @@ __pycache__
 *$py.class
 
 # Distribution / packaging
-.Python build/
+.Python
+build/
 develop-eggs/
 dist/
 downloads/
@@ -79,7 +80,8 @@ ENV/
 .idea/**/uiDesigner.xml
 .idea/**/gradle.xml
 .idea/**/libraries
-*.iws /out/
+*.iws
+/out/
 
 # Sublime Text
 *.tmlanguage.cache
@@ -112,12 +114,13 @@ GitHub.sublime-settings
 # No fetched CSV files
 *.csv
 
-# No Cookies files
+# Files written by segment_downloader: cookies (log in to the Strava account),
+# debug output (contains athlete names and account details) and the state of
+# interrupted downloads
 *.pkl
-
-# Files written by segment_downloader
+.segment_downloader_cookies.*
 debug/
+segment_downloader_*.state.json
+segment_downloader_*.state.json.tmp
 state.json
 state.json.tmp
-cookies.pkl
-state.pkl

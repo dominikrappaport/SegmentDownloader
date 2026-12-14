@@ -8,35 +8,44 @@ the results are joined into a single table.
 Written by Dominik Rappaport, dominik@rappaport.at, 2024
 """
 
+import contextlib
 import csv
+import functools
 import json
 import logging
 import math
 import os
-import pickle
 import time
+from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from email.utils import parsedate_to_datetime
-from typing import Any, Callable, Dict, List, Optional, Tuple, TypeVar
+from pathlib import Path
+from typing import Any, TypeVar
 from urllib.parse import urlencode, urlsplit
 
 from selenium import webdriver
 from selenium.common.exceptions import WebDriverException
-from selenium.webdriver.firefox.options import Options as FirefoxOptions
 
+from .browser import (
+    DEBUG_SUMMARY_SCRIPT,
+    FETCH_SCRIPT,
+    PAGE_PROPS_SCRIPT,
+    create_firefox,
+)
 from .constants import (
     AGE_GROUP_FILTER_VALUES,
     CATEGORIES_AGE,
     CATEGORIES_SEX,
     CATEGORIES_WEIGHT,
-    FILENAME_STATE,
     FILENAME_STATE_LEGACY,
+    FILENAME_STATE_PICKLE,
     GENDER_FILTER_VALUES,
     WEIGHT_CLASS_FILTER_VALUES,
-    cookies_path,
-    find_cookies_file,
+    csv_path,
+    state_path,
 )
+from .cookies import load_cookies
 from .exceptions import (
     AccessBlockedException,
     SegmentDownloaderException,
@@ -45,10 +54,11 @@ from .exceptions import (
 
 T = TypeVar("T")
 
-LeaderBoardType = List[Dict[str, Optional[str]]]
-LeaderBoardFilterType = Tuple[Optional[str], Optional[str], Optional[str]]
+LeaderBoardType = list[dict[str, str | None]]
+LeaderBoardFilterType = tuple[str | None, str | None, str | None]
 
 STATE_VERSION = 2
+# Keys a state file must have ("output" is optional: older state files lack it)
 STATE_KEYS = (
     "segment_id",
     "sex_filters",
@@ -100,103 +110,6 @@ FIELD_NAMES = [
     "Activity ID",
 ]
 
-# JavaScript fetching a URL with the browser's session (cookies). Returns the HTTP
-# status, the body, the final URL (after redirects) and the headers needed to
-# recognise a block. Used with execute_async_script: the last argument is the
-# callback. Status 0 means the request failed (e.g. no network).
-FETCH_SCRIPT = """
-const url = arguments[0];
-const done = arguments[arguments.length - 1];
-fetch(url, {credentials: "same-origin", headers: {"Accept": "application/json"}})
-    .then((response) => response.text().then((body) => done({
-        status: response.status,
-        body,
-        url: response.url,
-        contentType: response.headers.get("content-type") || "",
-        retryAfter: response.headers.get("retry-after"),
-    })))
-    .catch((error) => done({status: 0, body: String(error), url, contentType: "", retryAfter: null}));
-"""
-
-# JavaScript returning the page data Next.js embedded in the segment page, or null
-PAGE_PROPS_SCRIPT = """
-const element = document.getElementById("__NEXT_DATA__");
-if (!element) {
-    return null;
-}
-try {
-    return JSON.stringify(JSON.parse(element.textContent).props.pageProps);
-} catch (error) {
-    return null;
-}
-"""
-
-# JavaScript summarising the page structure for debugging. It lists tables,
-# elements that look like parts of a leaderboard, buttons, links that look like
-# pagination and frames, but no athlete names (links to athlete profiles are
-# left out and table rows are only counted).
-DEBUG_SUMMARY_SCRIPT = """
-const describe = (el) => {
-    const parts = [el.tagName.toLowerCase()];
-    if (el.id) parts.push("#" + el.id);
-    const cls = typeof el.className === "string" ? el.className.trim() : "";
-    if (cls) parts.push("." + cls.split(/\\s+/).join("."));
-    for (const attr of ["data-testid", "data-cy", "role", "aria-label"]) {
-        const value = el.getAttribute(attr);
-        if (value) parts.push(`[${attr}="${value}"]`);
-    }
-    return parts.join("");
-};
-const path = (el) => {
-    const chain = [];
-    for (let e = el; e && e !== document.body; e = e.parentElement) {
-        chain.unshift(describe(e));
-    }
-    return chain.join(" > ");
-};
-const short = (text) => (text || "").trim().replace(/\\s+/g, " ").slice(0, 60);
-const lines = [];
-lines.push("URL: " + location.href);
-lines.push("Title: " + document.title);
-lines.push("");
-const tables = document.querySelectorAll("table");
-lines.push(`== Tables (${tables.length}) ==`);
-tables.forEach((t) => {
-    lines.push(path(t));
-    const heads = Array.from(t.querySelectorAll("thead th, thead td"), (c) => short(c.innerText));
-    lines.push("  header: " + JSON.stringify(heads));
-    lines.push("  body rows: " + t.querySelectorAll("tbody tr").length);
-});
-lines.push("");
-const pattern = /leaderboard|result|pagination|paging|filter|effort|rank/i;
-const matches = Array.from(document.querySelectorAll("body *")).filter((el) =>
-    pattern.test([el.id, typeof el.className === "string" ? el.className : "",
-        el.getAttribute("data-testid") || "", el.getAttribute("data-cy") || ""].join(" "))
-);
-lines.push(`== Elements with leaderboard/result/pagination/filter/effort/rank in id, class or test id (${matches.length}, max. 200) ==`);
-matches.slice(0, 200).forEach((el) => lines.push(path(el) + `  (${el.children.length} children)`));
-lines.push("");
-const buttons = document.querySelectorAll("button, [role=button], select, summary");
-lines.push(`== Buttons and selects (${buttons.length}, max. 150) ==`);
-Array.from(buttons).slice(0, 150).forEach((el) =>
-    lines.push(describe(el) + "  text: " + JSON.stringify(short(el.innerText || el.value)))
-);
-lines.push("");
-const links = Array.from(document.querySelectorAll("a")).filter((a) =>
-    !/\\/athletes\\//.test(a.getAttribute("href") || "") &&
-    (/page=|filter=|age_group|weight_class|gender/.test(a.getAttribute("href") || "") ||
-     /^[\\u2190\\u2192<>\\d]+$|next|prev/i.test(short(a.innerText))));
-lines.push(`== Pagination/filter-like links (${links.length}, max. 100) ==`);
-links.slice(0, 100).forEach((a) =>
-    lines.push(describe(a) + "  text: " + JSON.stringify(short(a.innerText)) + "  href: " + a.getAttribute("href"))
-);
-lines.push("");
-const frames = document.querySelectorAll("iframe");
-lines.push(`== Frames (${frames.length}) ==`);
-frames.forEach((f) => lines.push(describe(f) + "  src: " + f.getAttribute("src")));
-return lines.join("\\n");
-"""
-
 
 @dataclass(frozen=True)
 class Phase:
@@ -205,9 +118,9 @@ class Phase:
     The overall leaderboard has no filters, the category leaderboards combine sex
     with either an age group or a weight group."""
 
-    sex: Optional[str] = None
-    age: Optional[str] = None
-    weight: Optional[str] = None
+    sex: str | None = None
+    age: str | None = None
+    weight: str | None = None
 
     @property
     def key(self) -> LeaderBoardFilterType:
@@ -221,9 +134,9 @@ class Phase:
         return ", ".join(filters) if filters else "overall"
 
     @property
-    def query(self) -> Dict[str, str]:
+    def query(self) -> dict[str, str]:
         """The query parameters selecting this phase's leaderboard."""
-        query = {"gender": GENDER_FILTER_VALUES.get(self.sex, "overall")}
+        query = {"gender": GENDER_FILTER_VALUES[self.sex] if self.sex else "overall"}
         if self.age is not None:
             query["filter_type"] = "age_group"
             query["filter_value"] = AGE_GROUP_FILTER_VALUES[self.age]
@@ -236,8 +149,8 @@ class Phase:
 
 
 def build_phases(
-    sex_filters: List[str], age_filters: List[str], weight_filters: List[str]
-) -> List[Phase]:
+    sex_filters: list[str], age_filters: list[str], weight_filters: list[str]
+) -> list[Phase]:
     """Return the phases to scrape in order: overall, sex/age, sex/weight."""
     return (
         [Phase()]
@@ -246,7 +159,7 @@ def build_phases(
     )
 
 
-def parse_retry_after(value: Optional[str]) -> Optional[float]:
+def parse_retry_after(value: str | None) -> float | None:
     """Return the seconds a Retry-After header asks to wait, or None.
 
     The header holds either a number of seconds or an HTTP date."""
@@ -264,7 +177,7 @@ def parse_retry_after(value: Optional[str]) -> Optional[float]:
     return max(0.0, (moment - datetime.now(timezone.utc)).total_seconds())
 
 
-def check_response(result: Dict[str, Any]) -> Dict[str, Any]:
+def check_response(result: dict[str, Any]) -> dict[str, Any]:
     """Check the result of FETCH_SCRIPT and return the parsed leaderboard.
 
     :param result: The result of FETCH_SCRIPT
@@ -344,14 +257,14 @@ def camelize(value: Any) -> Any:
     return value
 
 
-def format_number(value: Optional[float], decimals: int = 0) -> Optional[str]:
+def format_number(value: float | None, decimals: int = 0) -> str | None:
     """Format a number for the CSV file, or None if there is no value."""
     if value is None:
         return None
     return f"{value:.{decimals}f}"
 
 
-def format_duration(seconds: Optional[float]) -> Optional[str]:
+def format_duration(seconds: float | None) -> str | None:
     """Format a duration like Strava does: "13:33" or "1:02:05"."""
     if seconds is None:
         return None
@@ -363,7 +276,7 @@ def format_duration(seconds: Optional[float]) -> Optional[str]:
     return f"{minutes}:{secs:02d}"
 
 
-def parse_effort(effort: Dict[str, Any]) -> Dict[str, Optional[str]]:
+def parse_effort(effort: dict[str, Any]) -> dict[str, str | None]:
     """Convert a leaderboard entry of Strava's endpoint into a row of the CSV file.
 
     Speed is converted from m/s into km/h. Power is only exported if it was
@@ -390,7 +303,22 @@ def parse_effort(effort: Dict[str, Any]) -> Dict[str, Optional[str]]:
     }
 
 
-def entry_key(entry: Dict[str, Optional[str]]) -> Tuple[Optional[str], ...]:
+# Characters that make spreadsheet programs treat a cell as a formula
+FORMULA_PREFIXES = ("=", "+", "-", "@", "\t", "\r")
+
+
+def escape_formula(value: str | None) -> str | None:
+    """Keep a text cell from being run as a formula in a spreadsheet program.
+
+    Athlete names are chosen by the athletes. Excel and LibreOffice treat a cell
+    starting with =, +, - or @ as a formula, so such a name could run one (CSV
+    injection). A leading apostrophe makes them show the text instead."""
+    if value and value.startswith(FORMULA_PREFIXES):
+        return "'" + value
+    return value
+
+
+def entry_key(entry: dict[str, str | None]) -> tuple[str | None, ...]:
     """Return a hashable key identifying a leaderboard entry.
 
     A leaderboard lists each athlete once, so the athlete ID identifies an entry.
@@ -409,12 +337,14 @@ class SegmentDownloader:
     def __init__(
         self,
         segment_id: str,
-        sex_filters: Optional[List[str]] = None,
-        age_filters: Optional[List[str]] = None,
-        weight_filters: Optional[List[str]] = None,
+        sex_filters: list[str] | None = None,
+        age_filters: list[str] | None = None,
+        weight_filters: list[str] | None = None,
         headless: bool = False,
-        request_delay: Optional[float] = None,
+        request_delay: float | None = None,
         max_wait: float = 0,
+        output: str | os.PathLike | None = None,
+        escape_formulas: bool = True,
     ):
         """Initialize the SegmentDownloader object.
 
@@ -426,15 +356,21 @@ class SegmentDownloader:
         :param request_delay: Seconds between two requests (None = REQUEST_DELAY)
         :param max_wait: When Strava blocks access, wait up to this many seconds in
         total and retry before giving up (0 = give up at once)
+        :param output: The CSV file to write (default: leaderboard_<id>.csv)
+        :param escape_formulas: Protect athlete names that start like a formula
+        (see escape_formula)
 
         :exception SegmentDownloaderException: If the driver can't be created."""
         self.segment_id: str = segment_id
-        self.sex_filters: List[str] = sex_filters or CATEGORIES_SEX
-        self.age_filters: List[str] = age_filters or CATEGORIES_AGE
-        self.weight_filters: List[str] = weight_filters or CATEGORIES_WEIGHT
+        self.output: Path = Path(output) if output else csv_path(segment_id)
+        self.escape_formulas: bool = escape_formulas
+        self.state_file: Path = state_path(segment_id)
+        self.sex_filters: list[str] = sex_filters or CATEGORIES_SEX
+        self.age_filters: list[str] = age_filters or CATEGORIES_AGE
+        self.weight_filters: list[str] = weight_filters or CATEGORIES_WEIGHT
         self.completed_phase: int = 0
         self.completed_page: int = 0
-        self.last_response: Optional[Dict[str, Any]] = None
+        self.last_response: dict[str, Any] | None = None
         self.request_delay: float = (
             REQUEST_DELAY if request_delay is None else request_delay
         )
@@ -442,10 +378,10 @@ class SegmentDownloader:
         self.total_phases: int = len(
             build_phases(self.sex_filters, self.age_filters, self.weight_filters)
         )
-        self.driver: Optional[webdriver.Firefox] = None
+        self.driver: webdriver.Firefox | None = None
         self.driver = self._create_driver(headless)
 
-        self.leaderboard_data: Dict[LeaderBoardFilterType, LeaderBoardType] = {
+        self.leaderboard_data: dict[LeaderBoardFilterType, LeaderBoardType] = {
             (None, None, None): []
         }
 
@@ -463,7 +399,7 @@ class SegmentDownloader:
     def __exit__(self, *exc_info) -> None:
         self.close()
 
-    def save_debug_info(self, directory: str = "debug") -> List[str]:
+    def save_debug_info(self, directory: str = "debug") -> list[str]:
         """Save information for debugging: the last response of the leaderboard
         endpoint, the rendered HTML of the current page, a screenshot and a summary
         of the page structure without athlete names.
@@ -472,10 +408,11 @@ class SegmentDownloader:
 
         :param directory: The directory to write the files to
         :return: The paths of the files written"""
-        if self.driver is None:
+        driver = self.driver
+        if driver is None:
             return []
         os.makedirs(directory, exist_ok=True)
-        written: List[str] = []
+        written: list[str] = []
 
         def save(name: str, write) -> None:
             path = os.path.join(directory, name)
@@ -493,19 +430,18 @@ class SegmentDownloader:
             return write
 
         def write_summary(path: str) -> None:
-            write_text(self.driver.execute_script(DEBUG_SUMMARY_SCRIPT))(path)
+            write_text(driver.execute_script(DEBUG_SUMMARY_SCRIPT))(path)
 
         def write_html(path: str) -> None:
-            html = self.driver.execute_script(
-                "return document.documentElement.outerHTML;"
-            )
+            html = driver.execute_script("return document.documentElement.outerHTML;")
             write_text(html)(path)
 
         def write_screenshot(path: str) -> None:
-            full_page = getattr(self.driver, "save_full_page_screenshot", None)
-            if full_page is None or not full_page(path):
-                if not self.driver.save_screenshot(path):
-                    raise OSError("screenshot failed")
+            full_page = getattr(driver, "save_full_page_screenshot", None)
+            if (full_page is None or not full_page(path)) and not (
+                driver.save_screenshot(path)
+            ):
+                raise OSError("screenshot failed")
 
         if self.last_response is not None:
             save(
@@ -516,6 +452,15 @@ class SegmentDownloader:
         save("page.html", write_html)
         save("screenshot.png", write_screenshot)
         return written
+
+    @property
+    def browser(self) -> webdriver.Firefox:
+        """The browser, as long as it hasn't been closed.
+
+        :exception SegmentDownloaderException: If the browser was closed"""
+        if self.driver is None:
+            raise SegmentDownloaderException("The browser has already been closed.")
+        return self.driver
 
     def close(self) -> None:
         """Quit the browser. Errors while quitting are logged, not raised."""
@@ -535,33 +480,20 @@ class SegmentDownloader:
 
         :exception SegmentDownloaderException: If the driver can't be created, the
         cookies can't be loaded or they don't log in to Strava (any more)"""
-        driver: Optional[webdriver.Firefox] = None
+        # Load the cookies before starting the browser
+        cookies = load_cookies()
+        driver: webdriver.Firefox | None = None
         try:
-            # Look for the cookies before starting the browser
-            cookies_file = find_cookies_file()
-            if cookies_file is None:
-                raise FileNotFoundError(
-                    f"no cookie file at {cookies_path()}, please run "
-                    "segment_downloader_authenticate first"
-                )
-            options = FirefoxOptions()
-            if headless:
-                options.add_argument("-headless")
-            driver = webdriver.Firefox(options=options)
+            driver = create_firefox(headless)
             driver.get("https://www.strava.com")
-
-            with open(cookies_file, "rb") as file:
-                cookies = pickle.load(file)
-                for cookie in cookies:
-                    cookie["secure"] = True
-                    driver.add_cookie(cookie)
+            for cookie in cookies:
+                driver.add_cookie({**cookie, "secure": True})
 
             driver.get(LOGIN_CHECK_URL)
-            if urlsplit(driver.current_url).path.startswith("/login"):
-                driver.quit()
-                raise SegmentDownloaderException(
-                    f"The cookies in {cookies_file} don't log in to Strava (any "
-                    "more). Please run segment_downloader_authenticate again."
+            if urlsplit(driver.current_url).path.startswith(("/login", "/session")):
+                raise SessionExpiredException(
+                    "The saved cookies don't log in to Strava (any more). Please "
+                    "run segment_downloader_authenticate again."
                 )
 
             driver.set_script_timeout(TIMEOUT)
@@ -572,14 +504,12 @@ class SegmentDownloader:
             raise SegmentDownloaderException(
                 f"Can't create the driver ({exc.msg})."
             ) from exc
-        except (FileNotFoundError, IOError, pickle.PickleError) as exc:
+        except SegmentDownloaderException:
             if driver is not None:
                 driver.quit()
-            raise SegmentDownloaderException(
-                f"Can't load the cookies ({exc})."
-            ) from exc
+            raise
 
-    def _open_segment_page(self) -> Dict[str, Any]:
+    def _open_segment_page(self) -> dict[str, Any]:
         """Open the segment page and return the filters Strava offers for it.
 
         Opening the page also makes the browser's requests to the leaderboard
@@ -593,8 +523,8 @@ class SegmentDownloader:
         :exception SegmentDownloaderException: If the page can't be opened or isn't
         a segment page"""
         try:
-            self.driver.get(SEGMENT_URL.format(segment_id=self.segment_id))
-            page_props = self.driver.execute_script(PAGE_PROPS_SCRIPT)
+            self.browser.get(SEGMENT_URL.format(segment_id=self.segment_id))
+            page_props = self.browser.execute_script(PAGE_PROPS_SCRIPT)
         except WebDriverException as exc:
             raise SegmentDownloaderException(
                 f"Can't open the page of segment {self.segment_id} ({exc.msg})."
@@ -614,11 +544,11 @@ class SegmentDownloader:
             raise SegmentDownloaderException(
                 f"The page of segment {self.segment_id} has no leaderboard. Either "
                 "the segment ID is invalid or Strava changed its page "
-                f"({self.driver.current_url})."
+                f"({self.browser.current_url})."
             ) from exc
         return filters or {}
 
-    def _fetch_leaderboard_page(self, phase: Phase, page: int) -> Dict[str, Any]:
+    def _fetch_leaderboard_page(self, phase: Phase, page: int) -> dict[str, Any]:
         """Fetch one page of a leaderboard from Strava's endpoint.
 
         :param phase: The filters to apply
@@ -637,7 +567,7 @@ class SegmentDownloader:
         )
         logger.debug("Fetching %s", url)
         try:
-            result = self.driver.execute_async_script(FETCH_SCRIPT, url)
+            result = self.browser.execute_async_script(FETCH_SCRIPT, url)
         except WebDriverException as exc:
             raise SegmentDownloaderException(
                 f"Can't fetch the leaderboard ({exc.msg})."
@@ -672,8 +602,8 @@ class SegmentDownloader:
 
             page = self.completed_page + 1
             new_entries, total = self._wait_until_accessible(
-                lambda page=page: self._fetch_new_entries(
-                    phase, page, len(entries), seen
+                functools.partial(
+                    self._fetch_new_entries, phase, page, len(entries), seen
                 )
             )
 
@@ -694,7 +624,7 @@ class SegmentDownloader:
 
     def _fetch_new_entries(
         self, phase: Phase, page: int, read: int, seen: set
-    ) -> Tuple[LeaderBoardType, Optional[int]]:
+    ) -> tuple[LeaderBoardType, int | None]:
         """Fetch a page and return the entries not read yet and the total count.
 
         Strava sometimes stops delivering data without an error: the next page is
@@ -803,7 +733,7 @@ class SegmentDownloader:
         )
 
     @staticmethod
-    def _is_available(phase: Phase, filters: Dict[str, Any]) -> bool:
+    def _is_available(phase: Phase, filters: dict[str, Any]) -> bool:
         """Check whether Strava offers the phase's filter for this segment."""
         if phase.age is not None:
             available = filters.get("ageGroups")
@@ -861,9 +791,9 @@ class SegmentDownloader:
 
         self._add_attributes()
 
-        filter_sex_present = not self.sex_filters == CATEGORIES_SEX
-        filter_age_present = not self.age_filters == CATEGORIES_AGE
-        filter_weight_present = not self.weight_filters == CATEGORIES_WEIGHT
+        filter_sex_present = self.sex_filters != CATEGORIES_SEX
+        filter_age_present = self.age_filters != CATEGORIES_AGE
+        filter_weight_present = self.weight_filters != CATEGORIES_WEIGHT
 
         if filter_sex_present or filter_age_present or filter_weight_present:
 
@@ -886,9 +816,9 @@ class SegmentDownloader:
         self._write_to_csv()
         self.remove_state()
         logger.info(
-            "Wrote %d entries to leaderboard_%s.csv.",
+            "Wrote %d entries to %s.",
             len(self.leaderboard_data[(None, None, None)]),
-            self.segment_id,
+            self.output,
         )
 
     def _add_attributes(self) -> None:
@@ -896,8 +826,8 @@ class SegmentDownloader:
 
         The categories are looked up in dictionaries built once from the category
         leaderboards, so this runs in linear time."""
-        age_index: Dict[Tuple[Optional[str], ...], Tuple[str, str]] = {}
-        weight_index: Dict[Tuple[Optional[str], ...], Tuple[str, str]] = {}
+        age_index: dict[tuple[str | None, ...], tuple[str, str]] = {}
+        weight_index: dict[tuple[str | None, ...], tuple[str, str]] = {}
 
         for s in CATEGORIES_SEX:
             for a in CATEGORIES_AGE:
@@ -913,7 +843,7 @@ class SegmentDownloader:
             sex_weight = weight_index.get(key)
 
             if sex_weight is not None:
-                sex: Optional[str] = sex_weight[0]
+                sex: str | None = sex_weight[0]
             elif sex_age is not None:
                 sex = sex_age[0]
             else:
@@ -928,16 +858,18 @@ class SegmentDownloader:
         """Write the data to a CSV file.
 
         :exception SegmentDownloaderException: If the data can't be written to a CSV file."""
-        filename: str = f"leaderboard_{self.segment_id}.csv"
+        rows = self.leaderboard_data[(None, None, None)]
+        if self.escape_formulas:
+            rows = [{**row, "Name": escape_formula(row.get("Name"))} for row in rows]
 
         try:
-            with open(filename, "w", encoding="utf-8", newline="") as csvfile:
+            with open(self.output, "w", encoding="utf-8", newline="") as csvfile:
                 writer = csv.DictWriter(csvfile, fieldnames=FIELD_NAMES)
                 writer.writeheader()
-                writer.writerows(self.leaderboard_data[(None, None, None)])
+                writer.writerows(rows)
         except (OSError, csv.Error) as exc:
             raise SegmentDownloaderException(
-                f"Can't write the leaderboard data to a CSV file ({exc})"
+                f"Can't write the leaderboard data to {self.output} ({exc})"
             ) from exc
 
     def save_state(self) -> None:
@@ -947,7 +879,7 @@ class SegmentDownloader:
         leaves a broken state file behind.
 
         :exception SegmentDownloaderException: If the state can't be saved."""
-        state: Dict[str, Any] = {
+        state: dict[str, Any] = {
             "version": STATE_VERSION,
             "segment_id": self.segment_id,
             "sex_filters": self.sex_filters,
@@ -955,70 +887,113 @@ class SegmentDownloader:
             "weight_filters": self.weight_filters,
             "completed_phase": self.completed_phase,
             "completed_page": self.completed_page,
+            "output": str(self.output),
             "leaderboard_data": [
                 {"sex": s, "age": a, "weight": w, "entries": entries}
                 for (s, a, w), entries in self.leaderboard_data.items()
             ],
         }
-        temp_file = f"{FILENAME_STATE}.tmp"
+        temp_file = self.state_file.with_name(self.state_file.name + ".tmp")
         try:
             with open(temp_file, "w", encoding="utf-8") as file:
                 json.dump(state, file)
-            os.replace(temp_file, FILENAME_STATE)
+            os.replace(temp_file, self.state_file)
         except (OSError, TypeError, ValueError) as exc:
+            with contextlib.suppress(OSError):
+                os.remove(temp_file)
             raise SegmentDownloaderException(f"Can't save the state ({exc}).") from exc
 
     @staticmethod
-    def read_state() -> Dict[str, Any]:
-        """Read the saved state without creating a driver.
+    def read_state(segment_id: str) -> dict[str, Any]:
+        """Read the saved state of a segment's download without creating a driver.
 
+        A state file of version 0.4.x or older (state.json) is taken over if it
+        belongs to this segment.
+
+        :param segment_id: The segment ID
         :return: The saved state
 
-        :exception SegmentDownloaderException: If the state can't be read."""
-        if not os.path.exists(FILENAME_STATE) and os.path.exists(FILENAME_STATE_LEGACY):
+        :exception SegmentDownloaderException: If there is no saved download of the
+        segment or the state can't be read."""
+        path = state_path(segment_id)
+        if not path.exists():
+            SegmentDownloader._take_over_legacy_state(segment_id, path)
+        if not path.exists():
+            if os.path.exists(FILENAME_STATE_PICKLE):
+                raise SegmentDownloaderException(
+                    f"Found a state file ({FILENAME_STATE_PICKLE}) from an older "
+                    "version, which can't be resumed. Please start the download "
+                    "again without --resume."
+                )
             raise SegmentDownloaderException(
-                f"Found a state file ({FILENAME_STATE_LEGACY}) from an older version, "
-                "which can't be resumed. Please start the download again without "
-                "--resume."
+                f"There is no saved download of segment {segment_id} ({path} "
+                "doesn't exist). Please start the download without --resume."
             )
         try:
-            with open(FILENAME_STATE, encoding="utf-8") as file:
+            with open(path, encoding="utf-8") as file:
                 state = json.load(file)
         except (OSError, ValueError) as exc:
             raise SegmentDownloaderException(f"Can't load the state ({exc}).") from exc
 
         if not isinstance(state, dict) or state.get("version") != STATE_VERSION:
             raise SegmentDownloaderException(
-                f"The state file {FILENAME_STATE} is from another version of this "
-                "program and can't be resumed. Please start the download again "
-                "without --resume."
+                f"The state file {path} is from another version of this program "
+                "and can't be resumed. Please start the download again without "
+                "--resume."
             )
         missing = [key for key in STATE_KEYS if key not in state]
         if missing:
             raise SegmentDownloaderException(
-                f"Invalid state file {FILENAME_STATE} (missing {', '.join(missing)})."
+                f"Invalid state file {path} (missing {', '.join(missing)})."
+            )
+        if state["segment_id"] != segment_id:
+            raise SegmentDownloaderException(
+                f"The state file {path} is for segment {state['segment_id']}, "
+                f"not {segment_id}."
             )
         return state
+
+    @staticmethod
+    def _take_over_legacy_state(segment_id: str, path: Path) -> None:
+        """Rename the state file of an older version (state.json) to the segment's
+        state file, but only if it is a download of this segment."""
+        try:
+            with open(FILENAME_STATE_LEGACY, encoding="utf-8") as file:
+                state = json.load(file)
+        except (OSError, ValueError):
+            return  # Missing or not ours
+        if (
+            isinstance(state, dict)
+            and state.get("version") == STATE_VERSION
+            and state.get("segment_id") == segment_id
+        ):
+            os.replace(FILENAME_STATE_LEGACY, path)
+            logger.info("Continuing the download saved in %s.", FILENAME_STATE_LEGACY)
 
     @classmethod
     def load_state(
         cls,
+        segment_id: str,
         headless: bool = False,
-        request_delay: Optional[float] = None,
+        request_delay: float | None = None,
         max_wait: float = 0,
+        output: str | os.PathLike | None = None,
+        escape_formulas: bool = True,
     ) -> "SegmentDownloader":
         """Create a SegmentDownloader object from the saved state.
 
+        :param segment_id: The segment ID
         :param headless: Run Firefox without a visible window
         :param request_delay: Seconds between two requests (None = REQUEST_DELAY)
         :param max_wait: Seconds to wait in total while Strava blocks access
+        :param output: The CSV file to write (default: the one saved in the state)
+        :param escape_formulas: See __init__
         :return: The SegmentDownloader object
 
         :exception SegmentDownloaderException: If the state can't be loaded or the
         driver can't be created."""
-        state = cls.read_state()
+        state = cls.read_state(segment_id)
         try:
-            segment_id = state["segment_id"]
             filters = {
                 "sex_filters": state["sex_filters"],
                 "age_filters": state["age_filters"],
@@ -1032,7 +1007,7 @@ class SegmentDownloader:
             }
         except (KeyError, TypeError, ValueError) as exc:
             raise SegmentDownloaderException(
-                f"Invalid state file {FILENAME_STATE} ({exc})."
+                f"Invalid state file {state_path(segment_id)} ({exc})."
             ) from exc
 
         downloader = cls(
@@ -1040,6 +1015,8 @@ class SegmentDownloader:
             headless=headless,
             request_delay=request_delay,
             max_wait=max_wait,
+            output=output or state.get("output"),
+            escape_formulas=escape_formulas,
             **filters,
         )
         downloader.completed_phase = completed_phase
@@ -1047,11 +1024,10 @@ class SegmentDownloader:
         downloader.leaderboard_data.update(leaderboard_data)
         return downloader
 
-    @staticmethod
-    def remove_state() -> None:
+    def remove_state(self) -> None:
         """Remove the state file after a successful download."""
         try:
-            os.remove(FILENAME_STATE)
+            os.remove(self.state_file)
         except FileNotFoundError:
             pass
         except OSError as exc:

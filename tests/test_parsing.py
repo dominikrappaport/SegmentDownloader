@@ -74,12 +74,14 @@ def test_parse_effort_snake_case():
         "avg_watts": 100.4,
     }
     row = d.parse_effort(d.camelize(snake))
-    assert row["Name"] == "X" and row["Athlete ID"] == "5"
+    assert row["Name"] == "X"
+    assert row["Athlete ID"] == "5"
     assert (row["Speed"], row["Time"], row["Power"]) == ("36.0", "0:59", "100")
 
 
 @pytest.mark.parametrize(
-    "seconds, expected", [(0, "0:00"), (59, "0:59"), (813, "13:33"), (3600, "1:00:00")]
+    ("seconds", "expected"),
+    [(0, "0:00"), (59, "0:59"), (813, "13:33"), (3600, "1:00:00")],
 )
 def test_format_duration(seconds, expected):
     assert d.format_duration(seconds) == expected

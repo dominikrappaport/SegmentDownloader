@@ -1,6 +1,8 @@
 name: Publish to PyPI
 
-# Pushing a tag v<version> (e.g. v0.2.0) publishes the package to PyPI.
+# Pushing a tag v<version> (e.g. v0.2.0) publishes the package to PyPI and creates
+# a GitHub release with generated release notes and the built files (if a release
+# for the tag exists already, the files are added to it).
 # Authentication uses PyPI's trusted publishing (OpenID Connect), so no API token
 # is needed. PyPI's trusted publisher for segment_downloader must be set to
 # owner "dominikrappaport", repository "SegmentDownloader", workflow
@@ -19,12 +21,13 @@ jobs:
       name: UV
       url: https://pypi.org/project/segment_downloader/
     permissions:
-      id-token: write
+      contents: write # create the GitHub release
+      id-token: write # trusted publishing on PyPI
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
 
       - name: Install uv and setup the python version
-        uses: astral-sh/setup-uv@v5
+        uses: astral-sh/setup-uv@d4b2f3b6ecc6e67c4457f6d3e41ec42d3d0fcb86 # v5.4.2
 
       - name: Check that the tag matches the package version
         run: |
@@ -35,7 +38,7 @@ jobs:
           fi
 
       - name: Install the project
-        run: uv sync --all-groups
+        run: uv sync --locked --all-groups
 
       - name: Test
         run: uv run pytest
@@ -45,3 +48,14 @@ jobs:
 
       - name: Publish package
         run: uv publish --trusted-publishing always
+
+      - name: Create the GitHub release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          if gh release view "${GITHUB_REF_NAME}" > /dev/null 2>&1; then
+            gh release upload "${GITHUB_REF_NAME}" dist/* --clobber
+          else
+            gh release create "${GITHUB_REF_NAME}" dist/* --verify-tag \
+              --title "${GITHUB_REF_NAME}" --generate-notes
+          fi

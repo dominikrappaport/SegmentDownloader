@@ -19,8 +19,12 @@ Choose a segment with few efforts: the test downloads the whole leaderboard.
 import base64
 import binascii
 import csv
+import json
 import logging
 import os
+import sys
+import warnings
+from datetime import datetime, timedelta, timezone
 
 import pytest
 
@@ -31,7 +35,11 @@ from segment_downloader.authenticate import (
     authenticate,
 )
 from segment_downloader.constants import cookies_path
+from segment_downloader.cookies import cookies_expiry, is_valid_cookie_list
 from segment_downloader.downloader import FIELD_NAMES
+
+# Warn when the cookies in STRAVA_COOKIES expire within this many days
+EXPIRY_WARNING_DAYS = 30
 
 
 @pytest.fixture
@@ -73,11 +81,37 @@ def install_cookies(encoded: str) -> None:
     """Write the base64-encoded cookie file where the downloader looks for it."""
     try:
         data = base64.b64decode("".join(encoded.split()), validate=True)
+        cookies = json.loads(data)
     except (binascii.Error, ValueError):
-        pytest.fail("STRAVA_COOKIES isn't valid base64", pytrace=False)
+        pytest.fail(
+            "STRAVA_COOKIES isn't a base64-encoded JSON cookie file. Since version "
+            "0.5.0 the cookies are saved as JSON: run segment_downloader_authenticate "
+            "locally and update the secret.",
+            pytrace=False,
+        )
+    if not is_valid_cookie_list(cookies):
+        pytest.fail("STRAVA_COOKIES contains no list of cookies", pytrace=False)
+    warn_if_expiring(cookies)
     fd = os.open(cookies_path(), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
     with os.fdopen(fd, "wb") as file:
         file.write(data)
+
+
+def warn_if_expiring(cookies) -> None:
+    """Warn if the login cookie expires soon, so the secret can be renewed before
+    the test fails."""
+    expiry = cookies_expiry(cookies)
+    if expiry is None:
+        return
+    if expiry - datetime.now(timezone.utc) < timedelta(days=EXPIRY_WARNING_DAYS):
+        message = (
+            f"The cookies in STRAVA_COOKIES expire on {expiry:%Y-%m-%d}. Run "
+            "segment_downloader_authenticate locally and update the secret."
+        )
+        warnings.warn(message, stacklevel=2)
+        if os.getenv("GITHUB_ACTIONS"):
+            # Shown as a warning on the workflow run's summary page
+            sys.__stdout__.write(f"::warning title=Cookies expire soon::{message}\n")
 
 
 def login() -> None:
