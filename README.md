@@ -181,6 +181,10 @@ for the code Strava sent to your email address.
 as Strava asks for the password; if it sends a one-time code or shows a captcha, you have to enter or solve
 it in the browser window.
 
+If the automatic login fails (e.g. Strava answers "An unexpected error occurred"), log in by hand:
+`segment_downloader_authenticate --manual` opens Strava's login page in Firefox, waits until you have logged
+in there and then saves the cookies. `--debug` prints the state of the login page when the login fails.
+
 You can interrupt the script at any time using Ctrl+C as described in the section
 [Challenges that come with screen scraping](#challenges-that-come-with-screen-scraping). 
 If you want to continue where you left off, you can use the `--resume` switch:

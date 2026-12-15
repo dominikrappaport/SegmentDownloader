@@ -2,6 +2,7 @@
 
 import importlib
 import json
+import logging
 
 import pytest
 from selenium.common.exceptions import NoSuchElementException
@@ -256,3 +257,97 @@ def test_page_state_not_read_without_debug(page, monkeypatch, caplog):
     ):
         authenticate.authenticate()
     assert authenticate.LOGIN_DIAGNOSTICS_SCRIPT not in page.scripts
+
+
+# --- Manual login (--manual) ---
+
+
+class ManualLoginPage(FakeLoginPage):
+    """The person logs in by hand: after a few polls the dashboard is shown."""
+
+    def __init__(self, polls_until_login=2):
+        super().__init__()
+        self.polls = 0
+        self.polls_until_login = polls_until_login
+
+    @property
+    def current_url(self):
+        self.polls += 1
+        if self.polls_until_login is not None and self.polls > self.polls_until_login:
+            return DASHBOARD
+        return authenticate.LOGIN_URL
+
+    @current_url.setter
+    def current_url(self, value):
+        pass
+
+
+@pytest.fixture
+def manual_page(monkeypatch):
+    page = ManualLoginPage()
+    monkeypatch.setattr(browser.webdriver, "Firefox", lambda options=None: page)
+    monkeypatch.delenv("STRAVA_USERNAME", raising=False)
+    monkeypatch.delenv("STRAVA_PASSWORD", raising=False)
+    monkeypatch.setattr(
+        authenticate,
+        "WebDriverWait",
+        lambda driver, timeout, poll_frequency=0.5: RealWait(driver, 1, 0.01),
+    )
+    return page
+
+
+RealWait = authenticate.WebDriverWait
+
+
+def test_manual_login_saves_cookies_without_credentials(manual_page, capsys):
+    authenticate.authenticate(manual=True)
+    assert saved_cookies() == COOKIES
+    assert manual_page.typed == []
+    assert manual_page.clicks == []
+    assert manual_page.quit_called
+    assert "log in to Strava in the Firefox window" in capsys.readouterr().out
+
+
+def test_manual_login_timeout(manual_page):
+    manual_page.polls_until_login = None
+    with pytest.raises(AuthenticationError, match="wasn't completed"):
+        authenticate.authenticate(manual=True)
+    assert manual_page.quit_called
+    assert not cookies_path().exists()
+
+
+def test_manual_login_needs_visible_browser():
+    with pytest.raises(ValueError, match="visible"):
+        authenticate.authenticate(manual=True, headless=True)
+
+
+def test_main_manual(manual_page, capsys):
+    authenticate.main(["--manual"])
+    assert saved_cookies() == COOKIES
+    assert "Authentication successful" in capsys.readouterr().out
+
+
+def test_main_rejects_manual_with_headless(capsys):
+    with pytest.raises(SystemExit) as exc:
+        authenticate.main(["--manual", "--headless"])
+    assert exc.value.code == 2
+
+
+def test_main_suggests_manual_after_failure(page, capsys):
+    page.password = "other"
+    with pytest.raises(SystemExit) as exc:
+        authenticate.main([])
+    assert exc.value.code == 1
+    assert "--manual" in capsys.readouterr().err
+
+
+def test_main_debug_logs_page_state(page, caplog):
+    page.password = "other"
+    package_logger = logging.getLogger("segment_downloader")
+    level = package_logger.level
+    try:
+        with pytest.raises(SystemExit):
+            authenticate.main(["--debug"])
+    finally:
+        package_logger.setLevel(level)
+    assert "Login page state" in caplog.text
