@@ -141,6 +141,20 @@ automated use, e.g. in GitHub Actions with GitHub secrets, it reads them from th
 `STRAVA_USERNAME` and `STRAVA_PASSWORD` instead. Avoid typing `export STRAVA_PASSWORD=...` in an interactive
 shell: the password ends up in the shell history.
 
+> **The automatic login may fail.** Strava's bot protection can reject the browser controlled by the script:
+> after entering the email address or the password, Strava shows "An unexpected error occurred. Please try
+> again." In that case, log in by hand in your normal Firefox and let the script take over that login:
+>
+> 1. Log in to strava.com in a normal Firefox window (not a private one: Firefox doesn't keep the cookies of
+>    private windows).
+> 2. Run `segment_downloader_authenticate --from-firefox`.
+>
+> The script copies the Strava cookies from your Firefox profile, checks that they log in and saves them. If
+> you use several Firefox profiles, give the profile directory (shown in Firefox under `about:profiles`),
+> e.g. `segment_downloader_authenticate --from-firefox ~/.mozilla/firefox/abcd1234.default-release`.
+> Logging in by hand in the script's own browser (`--manual`) usually doesn't help, because Strava rejects
+> that browser itself.
+
 The script saves the cookies in the hidden file `.segment_downloader_cookies.json` in your home directory
 (e.g. `~/.segment_downloader_cookies.json`), readable only by you, so you can run `segment_downloader` from any
 directory. It also tells you until when Strava's login cookie is valid.
@@ -180,6 +194,8 @@ for the code Strava sent to your email address.
 `segment_downloader_authenticate --headless` logs in without a visible Firefox window. This works as long
 as Strava asks for the password; if it sends a one-time code or shows a captcha, you have to enter or solve
 it in the browser window.
+
+`segment_downloader_authenticate --debug` prints the state of the login page when the login fails.
 
 You can interrupt the script at any time using Ctrl+C as described in the section
 [Challenges that come with screen scraping](#challenges-that-come-with-screen-scraping). 

@@ -8,6 +8,7 @@ import getpass
 import logging
 import os
 import sys
+from pathlib import Path
 from typing import NoReturn
 
 from selenium.common.exceptions import (
@@ -27,6 +28,7 @@ from .exceptions import (
     InteractionRequiredError,
     SegmentDownloaderException,
 )
+from .firefox_import import take_over_login
 
 __all__ = [
     "AuthenticationError",
@@ -38,6 +40,8 @@ __all__ = [
 logger = logging.getLogger(__name__)
 
 LOGIN_URL = "https://www.strava.com/login"
+# Seconds a person has to log in by hand with --manual
+MANUAL_LOGIN_TIMEOUT = 300
 TIMEOUT = 20
 
 # Strava's login page is a Next.js app that uses CSS modules. Their class names
@@ -266,6 +270,28 @@ def _wait_until_logged_in(driver, wait):
         )
 
 
+def _wait_for_manual_login(driver) -> None:
+    """Wait until the person has logged in by hand in the browser window."""
+    print(
+        "Please log in to Strava in the Firefox window (accept or decline the "
+        "cookies, enter your email address and password). Waiting up to "
+        f"{MANUAL_LOGIN_TIMEOUT // 60} minutes; don't close the window.",
+        flush=True,
+    )
+    try:
+        WebDriverWait(driver, MANUAL_LOGIN_TIMEOUT, poll_frequency=1).until(
+            lambda drv: (
+                drv.current_url.startswith("https://www.strava.com/")
+                and not drv.current_url.startswith(LOGIN_URL)
+            )
+        )
+    except TimeoutException:
+        _fail(
+            driver,
+            f"The login wasn't completed within {MANUAL_LOGIN_TIMEOUT // 60} minutes.",
+        )
+
+
 def _can_prompt() -> bool:
     """Return whether the user can be asked on the console."""
     return sys.stdin is not None and sys.stdin.isatty()
@@ -293,18 +319,35 @@ def _credentials(interactive: bool) -> tuple[str, str]:
     return username, password
 
 
-def authenticate(headless: bool = False, interactive: bool = True) -> None:
+def authenticate(
+    headless: bool = False, interactive: bool = True, manual: bool = False
+) -> None:
     """Login to Strava and save the authentication cookies to a file, so we can reuse it later.
 
     :param headless: Run Firefox without a visible window
     :param interactive: Ask on the console for missing credentials and for a
     one-time code if Strava sends one. If False (e.g. in automated tests), raise
     ValueError or InteractionRequiredError instead, as for a captcha.
+    :param manual: Only open the login page and let the person log in by hand
+    in the browser window; no credentials needed. Can't be combined with
+    headless.
 
     :exception ValueError: If the credentials are missing
     :exception InteractionRequiredError: If Strava asks for a one-time code
     (non-interactive mode) or shows a captcha
     :exception AuthenticationError: If the login fails for another reason"""
+    if manual:
+        if headless:
+            raise ValueError("A manual login needs a visible browser window")
+        driver = create_firefox(headless=False)
+        try:
+            driver.get(LOGIN_URL)
+            _wait_for_manual_login(driver)
+            save_cookies(driver.get_cookies())
+        finally:
+            driver.quit()
+        return
+
     strava_username, strava_password = _credentials(interactive)
 
     driver = create_firefox(headless)
@@ -363,11 +406,60 @@ def main(argv=None):
         action="store_true",
         help="Run Firefox without a visible window.",
     )
+    parser.add_argument(
+        "--manual",
+        action="store_true",
+        help="Only open Strava's login page and let you log in by hand in the "
+        "Firefox window; the cookies are saved once you are logged in. Use it "
+        "if the automatic login fails.",
+    )
+    parser.add_argument(
+        "--from-firefox",
+        nargs="?",
+        const="",
+        metavar="PROFILE",
+        help="Don't log in, but take over the login of your normal Firefox: log "
+        "in to strava.com there (not in a private window), then run this. "
+        "Optionally give the profile directory (see about:profiles in Firefox); "
+        "by default the profiles are searched for Strava cookies. Use it if "
+        "Strava rejects the login with 'An unexpected error occurred'.",
+    )
+    parser.add_argument(
+        "--debug",
+        action="store_true",
+        help="Print debug messages, e.g. the state of the login page if the "
+        "login fails.",
+    )
     args = parser.parse_args(argv)
+    if args.manual and args.headless:
+        parser.error("--manual can't be combined with --headless")
+    if args.from_firefox is not None and (args.manual or args.headless):
+        parser.error("--from-firefox can't be combined with --manual or --headless")
+    if args.debug:
+        logging.basicConfig(format="%(message)s", stream=sys.stderr)
+        logging.getLogger("segment_downloader").setLevel(logging.DEBUG)
     try:
-        authenticate(headless=args.headless)
+        if args.from_firefox is not None:
+            profile = (
+                Path(args.from_firefox).expanduser() if args.from_firefox else None
+            )
+            cookies, found_in = take_over_login(profile)
+            save_cookies(cookies)
+            print(f"Took over the Strava login of the Firefox profile {found_in}.")
+        else:
+            authenticate(headless=args.headless, manual=args.manual)
     except ValueError as exc:
         print(f"Error: {exc}", file=sys.stderr)
+        sys.exit(1)
+    except AuthenticationError as exc:
+        print(f"Authentication failed: {exc}", file=sys.stderr)
+        if args.from_firefox is None:
+            print(
+                "If the automatic login keeps failing, log in to strava.com in "
+                "your normal Firefox and take over that login with "
+                "segment_downloader_authenticate --from-firefox",
+                file=sys.stderr,
+            )
         sys.exit(1)
     except (SegmentDownloaderException, WebDriverException, OSError) as exc:
         print(f"Authentication failed: {exc}", file=sys.stderr)
