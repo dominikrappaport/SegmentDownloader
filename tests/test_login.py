@@ -333,12 +333,12 @@ def test_main_rejects_manual_with_headless(capsys):
     assert exc.value.code == 2
 
 
-def test_main_suggests_manual_after_failure(page, capsys):
+def test_main_suggests_firefox_after_failure(page, capsys):
     page.password = "other"
     with pytest.raises(SystemExit) as exc:
         authenticate.main([])
     assert exc.value.code == 1
-    assert "--manual" in capsys.readouterr().err
+    assert "--from-firefox" in capsys.readouterr().err
 
 
 def test_main_debug_logs_page_state(page, caplog):

@@ -8,6 +8,7 @@ import getpass
 import logging
 import os
 import sys
+from pathlib import Path
 from typing import NoReturn
 
 from selenium.common.exceptions import (
@@ -27,6 +28,7 @@ from .exceptions import (
     InteractionRequiredError,
     SegmentDownloaderException,
 )
+from .firefox_import import take_over_login
 
 __all__ = [
     "AuthenticationError",
@@ -412,6 +414,17 @@ def main(argv=None):
         "if the automatic login fails.",
     )
     parser.add_argument(
+        "--from-firefox",
+        nargs="?",
+        const="",
+        metavar="PROFILE",
+        help="Don't log in, but take over the login of your normal Firefox: log "
+        "in to strava.com there (not in a private window), then run this. "
+        "Optionally give the profile directory (see about:profiles in Firefox); "
+        "by default the profiles are searched for Strava cookies. Use it if "
+        "Strava rejects the login with 'An unexpected error occurred'.",
+    )
+    parser.add_argument(
         "--debug",
         action="store_true",
         help="Print debug messages, e.g. the state of the login page if the "
@@ -420,20 +433,31 @@ def main(argv=None):
     args = parser.parse_args(argv)
     if args.manual and args.headless:
         parser.error("--manual can't be combined with --headless")
+    if args.from_firefox is not None and (args.manual or args.headless):
+        parser.error("--from-firefox can't be combined with --manual or --headless")
     if args.debug:
         logging.basicConfig(format="%(message)s", stream=sys.stderr)
         logging.getLogger("segment_downloader").setLevel(logging.DEBUG)
     try:
-        authenticate(headless=args.headless, manual=args.manual)
+        if args.from_firefox is not None:
+            profile = (
+                Path(args.from_firefox).expanduser() if args.from_firefox else None
+            )
+            cookies, found_in = take_over_login(profile)
+            save_cookies(cookies)
+            print(f"Took over the Strava login of the Firefox profile {found_in}.")
+        else:
+            authenticate(headless=args.headless, manual=args.manual)
     except ValueError as exc:
         print(f"Error: {exc}", file=sys.stderr)
         sys.exit(1)
     except AuthenticationError as exc:
         print(f"Authentication failed: {exc}", file=sys.stderr)
-        if not args.manual:
+        if args.from_firefox is None:
             print(
-                "If the automatic login keeps failing, log in by hand with "
-                "segment_downloader_authenticate --manual",
+                "If the automatic login keeps failing, log in to strava.com in "
+                "your normal Firefox and take over that login with "
+                "segment_downloader_authenticate --from-firefox",
                 file=sys.stderr,
             )
         sys.exit(1)
