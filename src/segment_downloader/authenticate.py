@@ -107,6 +107,16 @@ for (const id of ["CybotCookiebotDialog", "CybotCookiebotDialogBodyUnderlay"]) {
 }
 """
 
+# Seconds to wait for reCAPTCHA to finish loading before submitting a form
+RECAPTCHA_TIMEOUT = 10
+# JavaScript returning whether reCAPTCHA Enterprise has finished loading. Until
+# then only the loader's stub exists, without an execute function, and the page
+# can't get a reCAPTCHA token when the form is submitted.
+RECAPTCHA_READY_SCRIPT = """
+const enterprise = window.grecaptcha && window.grecaptcha.enterprise;
+return Boolean(enterprise && typeof enterprise.execute === "function");
+"""
+
 # JavaScript describing the state of the login page for debugging a failed login,
 # without personal data: whether reCAPTCHA and the consent banner loaded, what
 # was consented to and whether the browser reports being automated.
@@ -164,6 +174,21 @@ def _click(driver, element) -> None:
         element.click()
 
 
+def _wait_for_recaptcha(driver) -> None:
+    """Wait until reCAPTCHA has loaded, so submitting a form doesn't happen
+    before the page can get a reCAPTCHA token. Go on anyway after
+    RECAPTCHA_TIMEOUT seconds (e.g. if Strava no longer uses reCAPTCHA)."""
+    try:
+        WebDriverWait(driver, RECAPTCHA_TIMEOUT).until(
+            lambda drv: drv.execute_script(RECAPTCHA_READY_SCRIPT) is True
+        )
+        logger.debug("reCAPTCHA has loaded.")
+    except TimeoutException:
+        logger.debug(
+            "reCAPTCHA did not load within %d seconds; going on.", RECAPTCHA_TIMEOUT
+        )
+
+
 def _alert_text(driver) -> str:
     """Return the text of an error alert shown on the login page, if any."""
     texts = [a.text.strip() for a in driver.find_elements(*ALERT) if a.text.strip()]
@@ -204,7 +229,9 @@ def _enter_email(driver, wait, email: str):
     email_input.send_keys(email)
     # The button stays disabled until the page's JavaScript has loaded and the
     # email is valid. Clicking it earlier silently does nothing.
-    _click(driver, wait.until(EC.element_to_be_clickable(EMAIL_SUBMIT)))
+    submit = wait.until(EC.element_to_be_clickable(EMAIL_SUBMIT))
+    _wait_for_recaptcha(driver)
+    _click(driver, submit)
 
 
 def _wait_for_next_step(driver, wait) -> str:
@@ -233,6 +260,7 @@ def _enter_password(driver, wait, password: str):
     password_input = wait.until(EC.element_to_be_clickable(PASSWORD_INPUT))
     _click(driver, password_input)
     password_input.send_keys(password)
+    _wait_for_recaptcha(driver)
     _click(driver, wait.until(EC.element_to_be_clickable(PASSWORD_SUBMIT)))
 
 

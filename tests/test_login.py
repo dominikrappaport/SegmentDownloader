@@ -64,6 +64,16 @@ class FakeLoginPage:
         self.alert = ""
         self.quit_called = False
         self.scripts = []
+        # reCAPTCHA reports being ready from this check on (None: never)
+        self.recaptcha_ready_after = 0
+        self.recaptcha_checks = 0
+        # Whether reCAPTCHA was ready when each form was submitted
+        self.submitted_with_recaptcha = []
+
+    @property
+    def recaptcha_ready(self):
+        after = self.recaptcha_ready_after
+        return after is not None and self.recaptcha_checks > after
 
     # --- WebDriver API used by authenticate ---
 
@@ -81,6 +91,9 @@ class FakeLoginPage:
 
     def execute_script(self, script, *args):
         self.scripts.append(script)
+        if script == authenticate.RECAPTCHA_READY_SCRIPT:
+            self.recaptcha_checks += 1
+            return self.recaptcha_ready
         return json.dumps({"webdriver": True})
 
     def get_cookies(self):
@@ -126,12 +139,14 @@ class FakeLoginPage:
         return elements
 
     def _submit_email(self):
+        self.submitted_with_recaptcha.append(self.recaptcha_ready)
         if self.after_email == "alert":
             self.alert = "Please enter a valid email address."
         else:
             self.screen = self.after_email
 
     def _submit_password(self):
+        self.submitted_with_recaptcha.append(self.recaptcha_ready)
         typed = [keys for name, keys in self.typed if name == "password"]
         if typed and typed[-1] == self.password:
             self.current_url = DASHBOARD
@@ -160,6 +175,23 @@ def test_login_with_password(page):
     assert ("password", "secret") in page.typed
     assert saved_cookies() == COOKIES
     assert page.quit_called
+
+
+def test_login_waits_for_recaptcha_before_submitting(page):
+    page.recaptcha_ready_after = 3
+    authenticate.authenticate()
+    assert page.submitted_with_recaptcha == [True, True]
+    assert saved_cookies() == COOKIES
+
+
+def test_login_goes_on_if_recaptcha_never_loads(page, monkeypatch, caplog):
+    monkeypatch.setattr(authenticate, "RECAPTCHA_TIMEOUT", 0.3)
+    page.recaptcha_ready_after = None
+    with caplog.at_level("DEBUG", logger="segment_downloader"):
+        authenticate.authenticate()
+    assert page.submitted_with_recaptcha == [False, False]
+    assert "reCAPTCHA did not load" in caplog.text
+    assert saved_cookies() == COOKIES
 
 
 def test_login_switching_to_password(page):
